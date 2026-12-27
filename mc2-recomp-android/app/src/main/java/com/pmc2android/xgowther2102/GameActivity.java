@@ -14,6 +14,8 @@ import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.hardware.input.InputManager;
 import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
@@ -52,6 +54,7 @@ import android.widget.SeekBar;
 import android.widget.Spinner;
 import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -145,11 +148,42 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private boolean firstFrameLogged;
     private boolean gameplayStressLogged;
     private boolean resumeLogged;
+    private boolean bootTrialCleared;
+
+    private File bootTrialFile() {
+        return new File(getFilesDir(), "mc2_boot_trial.txt");
+    }
+
+    private void markBootTrialStarted() {
+        if (bootTrialCleared) return;
+        try (java.io.FileOutputStream fos = new java.io.FileOutputStream(bootTrialFile())) {
+            fos.write('1');
+            fos.flush();
+        } catch (Throwable ignored) {}
+    }
+
+    private void clearBootTrial() {
+        bootTrialCleared = true;
+        try {
+            File f = bootTrialFile();
+            if (f.isFile()) f.delete();
+        } catch (Throwable ignored) {}
+    }
 
     private MediaPlayer musicPlayer;
+    private AudioManager audioManager;
+    private AudioFocusRequest audioFocusRequest;
+    private final AudioManager.OnAudioFocusChangeListener audioFocusListener = focusChange -> {};
     private AlertDialog keyboardDialog;
     private AlertDialog exitDialog;
     private Runnable keyboardFocusRunnable;
+    private InGameMenuOverlay inGameOverlay;
+    private VelocityPadView velocityPad;
+    private PadEditorToolbar padEditorToolbar;
+    private FrameLayout rootLayout;
+    private GamepadRemapper.RuntimeTable gpRemap = new GamepadRemapper.RuntimeTable();
+    private boolean padLxLeft, padLxRight, padLyUp, padLyDown;
+    private boolean padRtHeld, padLtHeld;
     private LinearLayout quickMenuPanel;
     private Button quickMenuToggle;
     private Button toggleTouchBtn;
@@ -234,32 +268,27 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private void startMusic(String path, boolean loop) {
         releaseMusic();
         if (path == null || path.isEmpty()) return;
+        MediaPlayer mp = null;
+        boolean published = false;
         try {
-            MediaPlayer mp = new MediaPlayer();
+            mp = new MediaPlayer();
             mp.setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_GAME)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build());
             if (path.startsWith("dave:")) {
                 String[] parts = path.split(":", 4);
-                if (parts.length < 3) {
-                    releaseMusic();
-                    return;
-                }
+                if (parts.length < 3) return;
                 long offset = Long.parseLong(parts[1]);
                 long length = Long.parseLong(parts[2]);
                 Uri streamsUri = GameDataManager.documentUri(this, "streams_pc.dat");
                 if (streamsUri == null) {
                     PortDebug.warn("AUDIO", "Sin carpeta SAF para streams_pc.dat: " + path);
-                    releaseMusic();
                     return;
                 }
                 try (ParcelFileDescriptor pfd =
                              getContentResolver().openFileDescriptor(streamsUri, "r")) {
-                    if (pfd == null) {
-                        releaseMusic();
-                        return;
-                    }
+                    if (pfd == null) return;
                     mp.setDataSource(pfd.getFileDescriptor(), offset, length);
                 }
                 PortDebug.audio("Pista DAVE: " + (parts.length > 3 ? parts[3] : path));
@@ -267,7 +296,6 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                 Uri musicUri = GameDataManager.documentUri(this, path.substring(4));
                 if (musicUri == null) {
                     PortDebug.warn("AUDIO", "Sin carpeta SAF para la pista: " + path);
-                    releaseMusic();
                     return;
                 }
                 mp.setDataSource(this, musicUri);
@@ -280,20 +308,39 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                 }
                 mp.setDataSource(path);
             }
+            final MediaPlayer targetMp = mp;
             mp.setLooping(loop);
             mp.setOnErrorListener((player, what, extra) -> {
                 Log.w(TAG, "MediaPlayer error " + what + "/" + extra);
-                releaseMusic();
+                if (musicPlayer == player) releaseMusic();
+                else {
+                    try { player.release(); } catch (Throwable ignored) {}
+                }
                 return true;
             });
-            mp.prepare();
-            mp.start();
+            mp.setOnPreparedListener(player -> {
+                if (musicPlayer == targetMp && !isFinishing() && !isDestroyed()) {
+                    try {
+                        player.start();
+                        Log.i(TAG, "Background music started: " + path);
+                        PortDebug.audio("MediaPlayer iniciado: " + path);
+                    } catch (Throwable t) {
+                        releaseMusic();
+                    }
+                } else {
+                    try { player.release(); } catch (Throwable ignored) {}
+                }
+            });
             musicPlayer = mp;
-            Log.i(TAG, "Background music started: " + path);
-            PortDebug.audio("MediaPlayer iniciado: " + path);
+            published = true;
+            mp.prepareAsync();
         } catch (Exception e) {
             Log.e(TAG, "Cannot start background music: " + path, e);
-            releaseMusic();
+            if (published) releaseMusic();
+        } finally {
+            if (!published && mp != null) {
+                try { mp.release(); } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -344,10 +391,26 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         activeActivity = new WeakReference<>(this);
+        CrashReporter.installUncaughtHandler(this);
+        CrashReporter.markGameSessionStart(this);
+        if (Native.LOADED) {
+            Native.setLogDir(CrashReporter.logsDir(this).getAbsolutePath());
+        }
         PortDebug.life("GameActivity.onCreate");
         PortDebug.test("NIVEL 1 · arranque en frio, validacion de rutas");
 
         cfg = GameConfig.load(this);
+        if (bootTrialFile().isFile()) {
+            cfg.hwVertexTransform = false;
+            cfg.msaaSamples = 0;
+            cfg.bloomEnabled = false;
+            cfg.fxaaEnabled = false;
+            cfg.scalePercent = Math.min(cfg.scalePercent, 100);
+            cfg.gfxPreset = GameConfig.PRESET_CUSTOM;
+            cfg.save(this);
+            PortDebug.gfx("[RENDERER_RECOVERY] Fallback seguro aplicado tras fallo previo");
+            try { bootTrialFile().delete(); } catch (Throwable ignored) {}
+        }
         gameDataDir = resolveGameDataDir();
 
         if (savedInstanceState != null && savedInstanceState.getString(EXTRA_IMAGE_URI) != null) {
@@ -372,6 +435,35 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         bootAsync();
     }
 
+    private void requestGameAudioFocus() {
+        try {
+            if (audioManager == null) {
+                audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            }
+            if (audioManager == null) return;
+            if (audioFocusRequest == null) {
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_GAME)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build();
+                audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                        .setAudioAttributes(attrs)
+                        .setAcceptsDelayedFocusGain(true)
+                        .setOnAudioFocusChangeListener(audioFocusListener)
+                        .build();
+            }
+            audioManager.requestAudioFocus(audioFocusRequest);
+        } catch (Throwable ignored) {}
+    }
+
+    private void abandonGameAudioFocus() {
+        try {
+            if (audioManager != null && audioFocusRequest != null) {
+                audioManager.abandonAudioFocusRequest(audioFocusRequest);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
@@ -380,10 +472,21 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         if (resumeLogged) PortDebug.test("NIVEL 4 · resumen tras pausa/apagado");
         applyImmersiveMode();
         cfg = GameConfig.load(this);
+        if (inGameOverlay != null) inGameOverlay.setConfig(cfg);
+        applyVelocityPadConfig();
+        applyPerfBadgeStyle();
+        if (overlayView != null) {
+            overlayView.setVisibility(cfg.debugOverlay ? View.VISIBLE : View.GONE);
+        }
+        if (quickMenuToggle != null) {
+            quickMenuToggle.setVisibility(cfg.touchHidePill ? View.GONE : View.VISIBLE);
+        }
+        gpRemap = GamepadRemapper.loadRuntimeTable(this);
         syncGamepadPresence(false);
         if (Native.LOADED && booted) {
             worker.execute(() -> configureNative(gameDataDir.getAbsolutePath()));
         }
+        requestGameAudioFocus();
         startHud();
         tryAttach();
         resumeMusic();
@@ -399,6 +502,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         releaseMulticastLock();
         stopHud();
         pauseMusic();
+        abandonGameAudioFocus();
         input.releaseAll();
         if (Native.LOADED) Native.resetInput();
         detachNative();
@@ -418,6 +522,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         dismissKeyboard();
         dismissExitDialog();
         releaseMusic();
+        abandonGameAudioFocus();
         releaseMulticastLock();
         input.releaseAll();
         surfaceReady = false;
@@ -426,14 +531,19 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         if (active() == this) activeActivity = NO_ACTIVITY;
 
         if (Native.LOADED && !exiting) {
+            Native.flushSessionLog();
             Native.detach();
             Thread shutdown = new Thread(() -> {
                 Native.shutdown();
+                Native.flushSessionLog();
+                CrashReporter.markGameSessionCleanExit(getApplicationContext());
                 Log.i(TAG, "Native shutdown complete");
                 PortDebug.life("Native.shutdown completado");
             }, "mc2-shutdown");
             shutdown.setDaemon(true);
             shutdown.start();
+        } else if (!Native.LOADED && !exiting) {
+            CrashReporter.markGameSessionCleanExit(getApplicationContext());
         }
         final Uri syncTree = GameDataManager.loadTree(this);
         if (syncTree != null) {
@@ -477,13 +587,19 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        confirmAndExit();
+        if (velocityPad != null && velocityPad.isEditMode()) {
+            exitPadEditMode(true);
+            return;
+        }
+        if (inGameOverlay != null) inGameOverlay.handleBack();
+        else confirmAndExit();
     }
 
     // ------------------------------------------------------------------ UI
 
     private View buildUi() {
         FrameLayout root = new FrameLayout(this);
+        rootLayout = root;
         root.setBackgroundColor(Color.BLACK);
 
         surfaceView = new SurfaceView(this);
@@ -500,6 +616,118 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         buildHud((FrameLayout) controlsRoot);
         buildTouchControls((FrameLayout) controlsRoot);
         buildShortcutBar((FrameLayout) controlsRoot);
+
+        UiSfxPlayer.init(this);
+        inGameOverlay = new InGameMenuOverlay(this, cfg, new InGameMenuOverlay.Listener() {
+            @Override public void onOverlayVisibilityChanged(boolean open) {
+                input.releaseAll();
+                if (Native.LOADED) Native.resetInput();
+                if (open) {
+                    inGameOverlay.syncTouchState(touchControlsVisible, touchMouseEnabled, gamepadDetected);
+                } else {
+                    applyImmersiveMode();
+                }
+            }
+            @Override public void onToggleTouchHud(boolean visible) {
+                manualTouchOverride = visible;
+                applyTouchControlsVisibility(visible);
+            }
+            @Override public void onToggleTouchMouse(boolean enabled) {
+                touchMouseEnabled = enabled;
+                if (!touchMouseEnabled && touchCameraPad != null) touchCameraPad.cancelTouch();
+                if (inGameOverlay != null) {
+                    inGameOverlay.syncTouchState(touchControlsVisible, touchMouseEnabled, gamepadDetected);
+                }
+            }
+            @Override public void onPerfChanged() {
+                if (overlayView != null) {
+                    overlayView.setVisibility(cfg.debugOverlay ? View.VISIBLE : View.GONE);
+                }
+                applyPerfBadgeStyle();
+                syncFpsButtonLabel();
+                updateHud();
+            }
+            @Override public void onTouchConfigChanged() {
+                applyVelocityPadConfig();
+                syncGamepadPresence(false);
+                if (quickMenuToggle != null) {
+                    quickMenuToggle.setVisibility(cfg.touchHidePill ? View.GONE : View.VISIBLE);
+                }
+            }
+            @Override public void onOpenLayoutEditor() {
+                enterPadEditMode();
+            }
+            @Override public void onThemeChanged(Mc2Theme newTheme) {
+                if (velocityPad != null) velocityPad.setTheme(newTheme);
+                applyPerfBadgeStyle();
+                if (quickMenuToggle != null) {
+                    quickMenuToggle.setBackground(newTheme.focusableButtonBg(
+                        GameActivity.this, newTheme.panelTranslucent(0xBB), newTheme.border, newTheme.accent, 6f));
+                }
+            }
+            @Override public void onWidescreenChanged() {
+                if (Native.LOADED) {
+                    Native.setWidescreenConfig(cfg.aspectMode, cfg.widescreenFix, cfg.widescreenFov);
+                }
+            }
+            @Override public void onRemapChanged() {
+                gpRemap = GamepadRemapper.loadRuntimeTable(GameActivity.this);
+            }
+            @Override public void onMc2HookChanged() {
+                if (Native.LOADED && booted) {
+                    worker.execute(() -> configureNative(gameDataDir.getAbsolutePath()));
+                }
+            }
+            @Override public void onCheatsChanged() {
+                applyCheatsConfig();
+            }
+            @Override public void onCheatAction(int actionId) {
+                if (Native.LOADED) {
+                    Native.triggerCheatAction(actionId);
+                }
+            }
+            @Override public void onPulseKey(int dikCode) {
+                input.set("qm", dikCode, true);
+                mainHandler.postDelayed(() -> input.set("qm", dikCode, false), 120L);
+            }
+            @Override public void onOpenKeyboard() {
+                if (inGameOverlay != null) inGameOverlay.hideAll();
+                showKeyboardDialog();
+            }
+            @Override public void onExportLogs() {
+                if (Native.LOADED) Native.flushSessionLog();
+                Toast.makeText(GameActivity.this,
+                    AppLang.t("Generando paquete de logs (.zip)...", "Building log bundle (.zip)..."),
+                    Toast.LENGTH_SHORT).show();
+                final String extra = "device=" + Build.MANUFACTURER + " " + Build.MODEL
+                    + " api=" + Build.VERSION.SDK_INT
+                    + " cfg=" + (cfg != null ? cfg.summary() : "")
+                    + " cheats=" + (cfg != null ? cfg.activeCheatsCount() : 0);
+                worker.execute(() -> {
+                    final File zip = CrashReporter.exportLogBundleZip(getApplicationContext(), extra);
+                    mainHandler.post(() -> {
+                        if (zip != null && zip.isFile()) {
+                            boolean ok = CrashReporter.shareLogBundle(GameActivity.this, zip);
+                            Toast.makeText(GameActivity.this,
+                                ok ? zip.getName() : AppLang.t("Error al compartir ZIP", "Failed to share ZIP"),
+                                Toast.LENGTH_SHORT).show();
+                        } else {
+                            Toast.makeText(GameActivity.this,
+                                AppLang.t("No se pudo generar el ZIP de logs", "Could not create log ZIP"),
+                                Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                });
+            }
+            @Override public void onConfirmExit() {
+                performFullExit();
+            }
+        });
+        inGameOverlay.setElevation(200f);
+        root.addView(inGameOverlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+
         applyCutoutInsets(root);
         syncGamepadPresence(false);
         return root;
@@ -544,41 +772,63 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         fpsBadgeView.setTextColor(0xFF5CE68C);
         fpsBadgeView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         fpsBadgeView.setSingleLine(true);
-        fpsBadgeView.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 4));
+        fpsBadgeView.setPadding(Ui.dp(this, 8), Ui.dp(this, 3), Ui.dp(this, 8), Ui.dp(this, 3));
         fpsBadgeView.setText("-- FPS");
         fpsBadgeView.setClickable(false);
         fpsBadgeView.setFocusable(false);
+        fpsBadgeView.setElevation(150f);
+        overlay.setElevation(150f);
+        fpsBadgeView.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> syncPadHudAvoidance());
         parent.addView(fpsBadgeView);
         applyPerfBadgeStyle();
     }
 
     private void applyPerfBadgeStyle() {
         if (fpsBadgeView == null) return;
-        float spSize = cfg.perfTextSize == 0 ? 9.2f : (cfg.perfTextSize == 2 ? 12.2f : 10.5f);
+        Mc2Theme th = Mc2Theme.byId(cfg.uiTheme);
+        float spSize = cfg.perfTextSize == 0 ? 8.2f : (cfg.perfTextSize == 2 ? 10.8f : 9.4f);
         fpsBadgeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, spSize);
 
         int bgAlpha = Math.round(255f * GameConfig.clamp(cfg.perfBgOpacity, 0, 100) / 100f);
-        int borderAlpha = Math.round(bgAlpha * 0.35f);
-        int fill = (bgAlpha << 24) | 0x080B10;
-        int stroke = (borderAlpha << 24) | 0xFFFFFF;
-        fpsBadgeView.setBackground(Ui.rounded(this, fill, stroke, 10));
-        fpsBadgeView.setShadowLayer(bgAlpha < 60 ? 3f : 0f, 0f, 1f, 0xCC000000);
+        if (bgAlpha > 0) {
+            fpsBadgeView.setBackground(th.topAccentBorderBox(this,
+                Color.argb(bgAlpha, 11, 10, 20),
+                Color.argb(Math.round(bgAlpha * 0.45f), 255, 255, 255),
+                Color.argb(Math.max(bgAlpha, 200), Color.red(th.accent), Color.green(th.accent), Color.blue(th.accent)),
+                2f));
+        } else {
+            fpsBadgeView.setBackground(null);
+        }
+        fpsBadgeView.setShadowLayer(bgAlpha < 65 ? 3.5f : 0f, 0f, 1.2f, 0xE6000000);
 
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
-        int topM = Ui.dp(this, 10);
+        int topM = Ui.dp(this, 6);
         if (cfg.perfPos == GameConfig.PERF_POS_TOP_LEFT) {
             lp.gravity = Gravity.TOP | Gravity.START;
-            lp.setMargins(Ui.dp(this, 104), topM, 0, 0);
+            lp.setMargins(Ui.dp(this, 10), topM, 0, 0);
         } else if (cfg.perfPos == GameConfig.PERF_POS_TOP_RIGHT) {
             lp.gravity = Gravity.TOP | Gravity.END;
-            lp.setMargins(0, topM, Ui.dp(this, 144), 0);
+            lp.setMargins(0, topM, Ui.dp(this, 64), 0);
         } else {
             lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
             lp.setMargins(0, topM, 0, 0);
         }
         fpsBadgeView.setLayoutParams(lp);
+        fpsBadgeView.bringToFront();
         fpsBadgeView.setVisibility(cfg.showFpsCounter ? View.VISIBLE : View.GONE);
+        fpsBadgeView.post(this::syncPadHudAvoidance);
+    }
+
+    private void syncPadHudAvoidance() {
+        if (velocityPad == null || fpsBadgeView == null || cfg == null) return;
+        boolean vis = fpsBadgeView.getVisibility() == View.VISIBLE;
+        int ox = velocityPad.getLeft();
+        int oy = velocityPad.getTop();
+        velocityPad.setPerfHudBounds(vis, cfg.perfPos,
+            fpsBadgeView.getLeft() - ox,
+            fpsBadgeView.getRight() - ox,
+            fpsBadgeView.getBottom() - oy);
     }
 
     private void buildShortcutBar(FrameLayout parent) {
@@ -586,111 +836,23 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         cornerRoot.setOrientation(LinearLayout.VERTICAL);
         cornerRoot.setGravity(Gravity.END);
 
-        quickMenuToggle = Ui.button(this, "⚙", 0x88000000, 0xFFFFFFFF, 0x66FFFFFF);
-        quickMenuToggle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        Mc2Theme uiTh = Mc2Theme.byId(cfg.uiTheme);
+        quickMenuToggle = new Button(this);
+        quickMenuToggle.setText("MENU");
+        quickMenuToggle.setTextColor(uiTh.ivory);
+        quickMenuToggle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.2f);
+        quickMenuToggle.setTypeface(Mc2Theme.fontBold(this));
         quickMenuToggle.setPadding(0, 0, 0, 0);
+        quickMenuToggle.setBackground(uiTh.focusableButtonBg(
+                this, uiTh.panelTranslucent(0xBB), uiTh.border, uiTh.accent, 6f));
         LinearLayout.LayoutParams togLp = new LinearLayout.LayoutParams(
-                Ui.dp(this, 36), Ui.dp(this, 36));
+                Ui.dp(this, 48), Ui.dp(this, 32));
         cornerRoot.addView(quickMenuToggle, togLp);
 
-        quickMenuPanel = new LinearLayout(this);
-        quickMenuPanel.setOrientation(LinearLayout.VERTICAL);
-        quickMenuPanel.setGravity(Gravity.END);
-        quickMenuPanel.setPadding(Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 6));
-        quickMenuPanel.setBackground(Ui.rounded(this, 0xCC0D1119, 0x55FFFFFF, 10));
-        quickMenuPanel.setVisibility(View.GONE);
-
-        quickMenuPanel.addView(makeHoldButton("COLOR", DIK_F1, 0x88162B40, 0xAA4A9AE0, 96, 30));
-        quickMenuPanel.addView(makeHoldButton("RESPAWN", DIK_R, 0x88221A34, 0xAA785BC2, 96, 30));
-
-        Button keyboardBtn = Ui.button(this, "⌨ TECLADO", 0x99141A24, 0xFFFFFFFF, 0x55FFFFFF);
-        keyboardBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        keyboardBtn.setPadding(0, 0, 0, 0);
-        keyboardBtn.setOnClickListener(v -> {
-            setQuickMenuExpanded(false);
-            showKeyboardDialog();
+        quickMenuToggle.setOnClickListener(v -> {
+            if (inGameOverlay != null) inGameOverlay.openBackDock();
         });
-        quickMenuPanel.addView(keyboardBtn, panelBtnLp());
-
-        toggleTouchBtn = Ui.button(this, AppLang.t("TÁCTIL: ON", "TOUCH: ON"), 0x99141A24, 0xFFFFFFFF, 0x55FFFFFF);
-        toggleTouchBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        toggleTouchBtn.setPadding(0, 0, 0, 0);
-        toggleTouchBtn.setOnClickListener(v -> {
-            boolean next = !touchControlsVisible;
-            manualTouchOverride = next;
-            applyTouchControlsVisibility(next);
-        });
-        quickMenuPanel.addView(toggleTouchBtn, panelBtnLp());
-
-        toggleTouchMouseBtn = Ui.button(this, AppLang.t("RATÓN: OFF", "MOUSE: OFF"), 0x99141A24, 0xFFFFFFFF, 0x55FFFFFF);
-        toggleTouchMouseBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        toggleTouchMouseBtn.setPadding(0, 0, 0, 0);
-        toggleTouchMouseBtn.setOnClickListener(v -> {
-            touchMouseEnabled = !touchMouseEnabled;
-            if (!touchMouseEnabled && touchCameraPad != null) {
-                touchCameraPad.cancelTouch();
-            }
-            if (toggleTouchMouseBtn != null) {
-                toggleTouchMouseBtn.setText(touchMouseEnabled
-                        ? AppLang.t("RATÓN: ON", "MOUSE: ON")
-                        : AppLang.t("RATÓN: OFF", "MOUSE: OFF"));
-                toggleTouchMouseBtn.setBackground(Ui.rounded(this,
-                        0x99141A24, touchMouseEnabled ? 0xAA5CE68C : 0x55FFFFFF, 7));
-            }
-        });
-        quickMenuPanel.addView(toggleTouchMouseBtn, panelBtnLp());
-
-        toggleFpsBtn = Ui.button(this, cfg.showFpsCounter ? "FPS: ON" : "FPS: OFF",
-                0x99141A24, 0xFFFFFFFF, cfg.showFpsCounter ? 0xAA5CE68C : 0x55FFFFFF);
-        toggleFpsBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        toggleFpsBtn.setPadding(0, 0, 0, 0);
-        toggleFpsBtn.setOnClickListener(v -> {
-            boolean show = !cfg.showFpsCounter;
-            cfg.showFpsCounter = show;
-            cfg.save(this);
-            applyPerfBadgeStyle();
-            syncFpsButtonLabel();
-            updateHud();
-        });
-        quickMenuPanel.addView(toggleFpsBtn, panelBtnLp());
-
-        Button customFpsBtn = Ui.button(this, AppLang.t("CONF. FPS", "FPS CFG"), 0x99141A24, 0xFFFFFFFF, 0x55FFFFFF);
-        customFpsBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        customFpsBtn.setPadding(0, 0, 0, 0);
-        customFpsBtn.setOnClickListener(v -> {
-            setQuickMenuExpanded(false);
-            showPerfCustomizerDialog();
-        });
-        quickMenuPanel.addView(customFpsBtn, panelBtnLp());
-
-        Button toggleHud = Ui.button(this, "INFO / LOGS", 0x99141A24, 0xFFFFFFFF, 0x55FFFFFF);
-        toggleHud.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        toggleHud.setPadding(0, 0, 0, 0);
-        toggleHud.setOnClickListener(v -> {
-            boolean show = overlayView.getVisibility() != View.VISIBLE;
-            overlayView.setVisibility(show ? View.VISIBLE : View.GONE);
-            cfg.debugOverlay = show;
-            cfg.save(this);
-            updateHud();
-        });
-        quickMenuPanel.addView(toggleHud, panelBtnLp());
-
-        Button exit = Ui.button(this, AppLang.t("✕ SALIR", "✕ EXIT"), 0xAA421818, 0xFFFFFFFF, 0xAAD9534F);
-        exit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        exit.setPadding(0, 0, 0, 0);
-        exit.setOnClickListener(v -> {
-            setQuickMenuExpanded(false);
-            confirmAndExit();
-        });
-        quickMenuPanel.addView(exit, panelBtnLp());
-
-        LinearLayout.LayoutParams panelLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        panelLp.topMargin = Ui.dp(this, 6);
-        cornerRoot.addView(quickMenuPanel, panelLp);
-
-        quickMenuToggle.setOnClickListener(v ->
-                setQuickMenuExpanded(quickMenuPanel.getVisibility() != View.VISIBLE));
+        quickMenuToggle.setVisibility(cfg.touchHidePill ? View.GONE : View.VISIBLE);
 
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -698,7 +860,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         lp.setMargins(0, Ui.dp(this, 10), Ui.dp(this, 10), 0);
         parent.addView(cornerRoot, lp);
         cornerRoot.bringToFront();
-        cornerRoot.setElevation(100f);
+        cornerRoot.setElevation(160f);
     }
 
     private LinearLayout.LayoutParams panelBtnLp() {
@@ -713,7 +875,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             quickMenuPanel.setVisibility(expanded ? View.VISIBLE : View.GONE);
         }
         if (quickMenuToggle != null) {
-            quickMenuToggle.setText(expanded ? "✕" : "⚙");
+            quickMenuToggle.setText(expanded ? "X" : "MENU");
         }
     }
 
@@ -789,113 +951,68 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // Capa táctil de cámara/ratón (desactivada por defecto para evitar interferencias al conducir; activable en ⚙)
+        // Capa táctil de cámara/ratón (desactivada por defecto; activable desde el menú rápido)
         touchCameraPad = new TouchCameraPad(this);
         touchControlsLayer.addView(touchCameraPad, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // Botones Xbox View y Menu discretos arriba a la derecha junto al engrane (despejan barra de nitro y centro)
-        LinearLayout centerBar = new LinearLayout(this);
-        centerBar.setOrientation(LinearLayout.HORIZONTAL);
-        centerBar.setGravity(Gravity.CENTER_VERTICAL);
-        XboxControls.XboxButtonView btnView = makeXboxButton(
-                XboxControls.Glyph.VIEW, null, DIK_TAB, 0, 34, 34);
-        btnView.setAlpha(0.75f);
-        XboxControls.XboxButtonView btnMenu = makeXboxButton(
-                XboxControls.Glyph.MENU, null, DIK_ESCAPE, 0, 34, 34);
-        btnMenu.setAlpha(0.75f);
-        centerBar.addView(btnView, marginLp(34, 34, 8));
-        centerBar.addView(btnMenu, marginLp(34, 34, 0));
-        FrameLayout.LayoutParams cbLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP | Gravity.END);
-        cbLp.setMargins(0, Ui.dp(this, 16), Ui.dp(this, 62), 0);
-        touchControlsLayer.addView(centerBar, cbLp);
+        // Gamepad virtual "Velocity" adaptado a Midnight Club II (4 plantillas + editor en vivo)
+        velocityPad = new VelocityPadView(this, Mc2Theme.byId(cfg.uiTheme), input::set);
+        velocityPad.setOnUtilityListener(this::enterPadEditMode);
+        applyVelocityPadConfig();
+        touchControlsLayer.addView(velocityPad, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+    }
 
-        // Izquierda: D-Pad arriba a la izquierda + barra LB/LT/L3 + stick encima del minimapa para dejar el mapa 100% libre
-        XboxControls.XboxDpadView dpad = new XboxControls.XboxDpadView(this, input::set,
-                DIK_SEMICOLON, DIK_UP,
-                DIK_APOSTROPHE, DIK_DOWN,
-                DIK_MINUS, DIK_LEFT,
-                DIK_EQUALS, DIK_RIGHT);
-        dpad.setAlpha(0.84f);
-        FrameLayout.LayoutParams dpadLp = new FrameLayout.LayoutParams(
-                Ui.dp(this, 82), Ui.dp(this, 82), Gravity.TOP | Gravity.START);
-        dpadLp.setMargins(Ui.dp(this, 12), Ui.dp(this, 10), 0, 0);
-        touchControlsLayer.addView(dpad, dpadLp);
+    private void applyVelocityPadConfig() {
+        if (velocityPad == null || cfg == null) return;
+        velocityPad.setTheme(Mc2Theme.byId(cfg.uiTheme));
+        velocityPad.setPadTemplate(cfg.padTemplate);
+        velocityPad.setSteerMode(cfg.touchSteerMode);
+        velocityPad.setFloatingStick(cfg.touchFloatingStick);
+        velocityPad.setHapticEnabled(cfg.touchHaptic);
+        velocityPad.setHidePill(cfg.touchHidePill);
+        velocityPad.setOpacityPct(cfg.touchOpacity);
+        velocityPad.setDeadzonePct(cfg.stickDeadzone);
+    }
 
-        AnalogStickView joy = new AnalogStickView(this, "stick-left", false);
-        FrameLayout.LayoutParams joyLp = new FrameLayout.LayoutParams(
-                Ui.dp(this, 122), Ui.dp(this, 122), Gravity.BOTTOM | Gravity.START);
-        joyLp.setMargins(Ui.dp(this, 14), 0, 0, Ui.dp(this, 96));
-        touchControlsLayer.addView(joy, joyLp);
-
-        LinearLayout leftShoulder = new LinearLayout(this);
-        leftShoulder.setOrientation(LinearLayout.HORIZONTAL);
-        leftShoulder.setGravity(Gravity.CENTER_VERTICAL);
-        leftShoulder.addView(makeXboxButton(XboxControls.Glyph.LB, "PESO", DIK_LSHIFT, 0, 48, 40));
-        leftShoulder.addView(makeXboxButton(XboxControls.Glyph.LT, "ATRÁS", DIK_NUMPAD0, 0, 52, 40));
-        leftShoulder.addView(makeXboxButton(XboxControls.Glyph.L3, "LUCES", DIK_F, 0, 42, 40));
-        FrameLayout.LayoutParams lsLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM | Gravity.START);
-        lsLp.setMargins(Ui.dp(this, 10), 0, 0, Ui.dp(this, 224));
-        touchControlsLayer.addView(leftShoulder, lsLp);
-
-        // Derecha: layout Xbox elevado sobre el velocímetro para no tapar el marcador ni el arco de nitro
-        LinearLayout rightCluster = new LinearLayout(this);
-        rightCluster.setOrientation(LinearLayout.VERTICAL);
-        rightCluster.setGravity(Gravity.END);
-
-        LinearLayout rightTopRow = new LinearLayout(this);
-        rightTopRow.setOrientation(LinearLayout.HORIZONTAL);
-        rightTopRow.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        rightTopRow.addView(makeXboxButton(XboxControls.Glyph.R3, "MAPA", DIK_M, 0, 42, 40));
-        rightTopRow.addView(makeXboxButton(XboxControls.Glyph.RB, "CLAXON", DIK_H, 0, 48, 40));
-        rightTopRow.addView(makeXboxButton(XboxControls.Glyph.RT, "NITRO", DIK_X, 0, 62, 40));
-        LinearLayout.LayoutParams rtRowLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rtRowLp.bottomMargin = Ui.dp(this, 4);
-        rightCluster.addView(rightTopRow, rtRowLp);
-
-        FrameLayout diamond = new FrameLayout(this);
-        XboxControls.XboxButtonView btnY = makeXboxButton(
-                XboxControls.Glyph.Y, "CÁM", DIK_C, 0, 46, 46);
-        XboxControls.XboxButtonView btnX = makeXboxButton(
-                XboxControls.Glyph.X, "FRENO", DIK_DOWN, 0, 52, 52);
-        XboxControls.XboxButtonView btnB = makeXboxButton(
-                XboxControls.Glyph.B, "MANO", DIK_SPACE, DIK_B, 52, 52);
-        XboxControls.XboxButtonView btnA = makeXboxButton(
-                XboxControls.Glyph.A, "GAS", DIK_UP, DIK_RETURN, 58, 58);
-
-        FrameLayout.LayoutParams lpY = new FrameLayout.LayoutParams(
-                Ui.dp(this, 46), Ui.dp(this, 46), Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        FrameLayout.LayoutParams lpX = new FrameLayout.LayoutParams(
-                Ui.dp(this, 52), Ui.dp(this, 52), Gravity.START | Gravity.CENTER_VERTICAL);
-        FrameLayout.LayoutParams lpB = new FrameLayout.LayoutParams(
-                Ui.dp(this, 52), Ui.dp(this, 52), Gravity.END | Gravity.CENTER_VERTICAL);
-        FrameLayout.LayoutParams lpA = new FrameLayout.LayoutParams(
-                Ui.dp(this, 58), Ui.dp(this, 58), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        diamond.addView(btnY, lpY);
-        diamond.addView(btnX, lpX);
-        diamond.addView(btnB, lpB);
-        diamond.addView(btnA, lpA);
-
-        LinearLayout.LayoutParams diamLp = new LinearLayout.LayoutParams(
-                Ui.dp(this, 158), Ui.dp(this, 148));
-        rightCluster.addView(diamond, diamLp);
-
-        FrameLayout.LayoutParams clusterLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM | Gravity.END);
-        clusterLp.setMargins(0, 0, Ui.dp(this, 8), Ui.dp(this, 68));
-        touchControlsLayer.addView(rightCluster, clusterLp);
-        // Bloquear huecos entre botones para que ningun toque cercano filtre al pad de camara/raton
-        final View.OnTouchListener buttonGapShield = (v, ev) -> true;
-        for (View zone : new View[]{centerBar, leftShoulder, rightCluster, rightTopRow, diamond}) {
-            zone.setOnTouchListener(buttonGapShield);
+    private void enterPadEditMode() {
+        if (velocityPad == null || rootLayout == null) return;
+        if (inGameOverlay != null && inGameOverlay.isOpen()) inGameOverlay.hideAll();
+        input.releaseAll();
+        if (Native.LOADED) Native.resetInput();
+        if (touchControlsLayer != null) {
+            touchControlsLayer.setVisibility(View.VISIBLE);
+            touchControlsLayer.setAlpha(1.0f);
         }
+        velocityPad.setEditMode(true);
+        if (padEditorToolbar != null && padEditorToolbar.getView().getParent() != null) {
+            rootLayout.removeView(padEditorToolbar.getView());
+        }
+        padEditorToolbar = new PadEditorToolbar(this, velocityPad, Mc2Theme.byId(cfg.uiTheme), this::exitPadEditMode);
+        padEditorToolbar.getView().setElevation(220f);
+        rootLayout.addView(padEditorToolbar.getView());
+    }
+
+    private void exitPadEditMode(boolean save) {
+        if (velocityPad != null) {
+            if (save) {
+                velocityPad.saveCustomLayout();
+                Toast.makeText(this, AppLang.t("Layout táctil guardado", "Touch layout saved"),
+                        Toast.LENGTH_SHORT).show();
+            } else {
+                velocityPad.loadCustomLayout();
+            }
+            velocityPad.setEditMode(false);
+        }
+        if (padEditorToolbar != null && rootLayout != null) {
+            rootLayout.removeView(padEditorToolbar.getView());
+            padEditorToolbar = null;
+        }
+        syncGamepadPresence(false);
+        applyImmersiveMode();
     }
 
     private final InputManager.InputDeviceListener inputDeviceListener =
@@ -931,14 +1048,20 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void syncGamepadPresence(boolean resetManualOnDisconnect) {
-        boolean present = XboxControls.hasConnectedGamepad();
+        boolean present = GamepadUtils.hasPhysicalGamepad();
         boolean prev = gamepadDetected;
         gamepadDetected = present;
         if (!present && prev && resetManualOnDisconnect) {
             manualTouchOverride = null;
+            Toast.makeText(this, AppLang.t("Mando desconectado: Velocity activo",
+                    "Gamepad disconnected: Velocity shown"), Toast.LENGTH_SHORT).show();
         }
         if (present && !prev) {
             manualTouchOverride = null;
+            if (resetManualOnDisconnect) {
+                Toast.makeText(this, AppLang.t("Mando detectado: controles táctiles ocultos",
+                        "Gamepad detected: touch controls hidden"), Toast.LENGTH_SHORT).show();
+            }
         }
         boolean autoHide = cfg == null || cfg.autoHideTouchOnGamepad;
         boolean desiredVisible = (manualTouchOverride != null)
@@ -950,16 +1073,22 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private void applyTouchControlsVisibility(boolean visible) {
         touchControlsVisible = visible;
         if (!visible) {
+            if (velocityPad != null) velocityPad.resetTouches();
             input.releaseAll();
             if (Native.LOADED) Native.resetInput();
         }
         if (touchControlsLayer != null) {
             touchControlsLayer.setVisibility(visible ? View.VISIBLE : View.GONE);
-            float alpha = cfg != null ? Math.max(0.4f, Math.min(1.0f, cfg.touchOpacity / 100f)) : 0.85f;
-            touchControlsLayer.setAlpha(alpha);
+            touchControlsLayer.setAlpha(1.0f);
+        }
+        if (velocityPad != null && cfg != null) {
+            velocityPad.setOpacityPct(cfg.touchOpacity);
         }
         if (toggleTouchBtn != null) {
             toggleTouchBtn.setText(visible ? "TÁCTIL: ON" : "TÁCTIL: OFF");
+        }
+        if (inGameOverlay != null) {
+            inGameOverlay.syncTouchState(visible, touchMouseEnabled, gamepadDetected);
         }
     }
 
@@ -996,6 +1125,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                 bottom = insets.getSystemWindowInsetBottom();
             }
             if (controlsRoot != null) controlsRoot.setPadding(left, top, right, bottom);
+            if (velocityPad != null) velocityPad.setSafeInsets(left, top, right, bottom);
+            if (inGameOverlay != null) inGameOverlay.setSafeInsets(left, top, right, bottom);
             return insets;
         });
     }
@@ -1065,9 +1196,11 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         }
 
         worker.execute(() -> {
+            final GameDataManager.ScanSession session;
             final GameDataManager.Report report;
             try {
-                report = GameDataManager.validate(GameActivity.this, tree);
+                session = GameDataManager.createScanSession(GameActivity.this, tree);
+                report = GameDataManager.validate(GameActivity.this, tree, session);
             } catch (Exception e) {
                 failBoot("No se pudo leer la carpeta SAF: " + e.getMessage());
                 return;
@@ -1092,7 +1225,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             configureNative(gameDataDir.getAbsolutePath());
 
             GameDataManager.RegisterResult reg = GameDataManager.registerAll(
-                    GameActivity.this, tree, (name, done, total) -> {
+                    GameActivity.this, tree, session, (name, done, total) -> {
                         if (done % 25 == 0 || done == total) {
                             PortDebug.data("SAF registro " + done + "/" + total);
                         }
@@ -1106,7 +1239,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
             String result;
             try (ParcelFileDescriptor pfd =
-                         GameDataManager.openExecutable(GameActivity.this, tree)) {
+                         GameDataManager.openExecutable(GameActivity.this, tree, session)) {
                 result = Native.boot(pfd.getFd(), pfd.getStatSize());
             } catch (Exception e) {
                 result = "ERR=" + e.getClass().getSimpleName() + ": " + e.getMessage();
@@ -1124,15 +1257,30 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         }
         Native.setGraphicsEnhancements(cfg.anisoLevel, cfg.depth24, cfg.fogEnabled,
                 cfg.msaaSamples, cfg.bloomEnabled, cfg.fxaaEnabled, cfg.nightEnhance);
+        Native.setGraphicsExtra(cfg.hwVertexTransform, cfg.mipmapsEnabled, cfg.aspectMode,
+                cfg.bloomStrength, cfg.gammaPercent, cfg.ditherEnabled);
+        Native.setWidescreenConfig(cfg.aspectMode, cfg.widescreenFix, cfg.widescreenFov);
         Native.setMc2HookConfig(cfg.mc2hEnabled, cfg.mc2hOpenSpy, cfg.mc2hMultiDat,
                 cfg.mc2hReflectionRes, cfg.mc2hReflNoSkip, cfg.mc2hAiPlayerModels,
                 cfg.mc2hShadowPercent, cfg.mc2hBodyShader, cfg.mc2hDrawDistPercent,
                 cfg.mc2hMenuScrollFix, cfg.mc2hBurnoutFpsFix, cfg.mc2hManualReverse,
                 cfg.mc2hExpandWorld, cfg.mc2hTimeWarpPercent, cfg.mc2hGravityDeci);
+        applyCheatsConfig();
         Native.init(dataDir, work.getAbsolutePath(), cfg.renderer, cfg.scalePercent,
                 cfg.fpsCap, cfg.linearFilter, cfg.vsync);
         Native.setLaunchArgs(cfg.launchArgs);
         PortDebug.data("Native.init(dataDir=" + dataDir + ")");
+    }
+
+    private void applyCheatsConfig() {
+        if (!Native.LOADED || cfg == null) return;
+        float aiDiff = cfg.cheatAiDiffTenths < 0 ? -1.0f : cfg.cheatAiDiffTenths / 10.0f;
+        float gameSpeed = cfg.cheatGameSpeedPct <= 0 ? 0.0f : cfg.cheatGameSpeedPct / 100.0f;
+        float nitroMult = cfg.cheatNitroMultTenths / 10.0f;
+        Native.setCheatsConfig(cfg.cheatBuiltinMask, cfg.cheatTrainerMask,
+                aiDiff, gameSpeed, nitroMult,
+                cfg.cheatTrafficDensity, cfg.cheatPedDensity,
+                cfg.cheatTimeOfDay, cfg.cheatWeather);
     }
 
     private void onBootFinished(String result) {
@@ -1157,6 +1305,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private void tryAttach() {
         if (!bootSucceeded || !surfaceReady || attached || !resumed) return;
         if (surface == null || !surface.isValid() || !Native.LOADED) return;
+        markBootTrialStarted();
         Native.attach(surface);
         attached = true;
         PortDebug.gfx("attach(surface) · " + cfg.summary());
@@ -1167,6 +1316,12 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         if (!attached) return;
         attached = false;
         Native.detach();
+    }
+
+    private void detachNativeSync(int timeoutMs) {
+        if (!attached) return;
+        attached = false;
+        Native.detachSync(timeoutMs);
     }
 
     // ------------------------------------------------------- SurfaceHolder
@@ -1191,7 +1346,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         surfaceReady = false;
-        detachNative();
+        detachNativeSync(300);
         surface = null;
         PortDebug.gfx("surfaceDestroyed · contexto EGL liberado por el hilo de render");
     }
@@ -1235,15 +1390,27 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
     private long prevProcTicks = -1L;
     private long prevSampleNs = -1L;
+    private boolean sysCpuBlocked = false;
+    private boolean sysGpuBlocked = false;
+    private int cachedCpuCoreCount = -1;
 
     private PerfSample sampleHardwarePerf() {
         PerfSample p = new PerfSample();
-        int peakKhz = -1;
-        for (int i = 0; i < 16; i++) {
-            long khz = readSysLong("/sys/devices/system/cpu/cpu" + i + "/cpufreq/scaling_cur_freq");
-            if (khz > peakKhz) peakKhz = (int) khz;
+        if (!sysCpuBlocked) {
+            int peakKhz = -1;
+            int limit = cachedCpuCoreCount > 0 ? cachedCpuCoreCount : 16;
+            for (int i = 0; i < limit; i++) {
+                long khz = readSysLong("/sys/devices/system/cpu/cpu" + i + "/cpufreq/scaling_cur_freq");
+                if (khz > peakKhz) peakKhz = (int) khz;
+                else if (khz < 0 && i == 0 && cachedCpuCoreCount <= 0) break;
+            }
+            if (peakKhz > 0) {
+                p.cpuMaxMhz = peakKhz / 1000;
+                if (cachedCpuCoreCount <= 0) cachedCpuCoreCount = Math.max(1, Runtime.getRuntime().availableProcessors());
+            } else {
+                sysCpuBlocked = true;
+            }
         }
-        if (peakKhz > 0) p.cpuMaxMhz = peakKhz / 1000;
 
         long nowNs = System.nanoTime();
         long procTicks = readSelfCpuTicks();
@@ -1260,19 +1427,22 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             prevSampleNs = nowNs;
         }
 
-        long gpuClkMhz = readSysLong("/sys/class/kgsl/kgsl-3d0/clock_mhz");
-        if (gpuClkMhz > 0) {
-            p.gpuMhz = (int) gpuClkMhz;
-        } else {
-            long hz = readSysLong("/sys/class/kgsl/kgsl-3d0/gpuclk");
-            if (hz <= 0) hz = readSysLong("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq");
-            if (hz <= 0) hz = readSysLong("/sys/kernel/gpu/gpu_clock");
-            if (hz <= 0) hz = readSysLong("/sys/class/misc/mali0/device/devfreq/devfreq0/cur_freq");
-            if (hz > 1_000_000L) p.gpuMhz = (int) (hz / 1_000_000L);
-            else if (hz > 10_000L) p.gpuMhz = (int) (hz / 1_000L);
-            else if (hz > 0L) p.gpuMhz = (int) hz;
+        if (!sysGpuBlocked) {
+            long gpuClkMhz = readSysLong("/sys/class/kgsl/kgsl-3d0/clock_mhz");
+            if (gpuClkMhz > 0) {
+                p.gpuMhz = (int) gpuClkMhz;
+            } else {
+                long hz = readSysLong("/sys/class/kgsl/kgsl-3d0/gpuclk");
+                if (hz <= 0) hz = readSysLong("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq");
+                if (hz <= 0) hz = readSysLong("/sys/kernel/gpu/gpu_clock");
+                if (hz <= 0) hz = readSysLong("/sys/class/misc/mali0/device/devfreq/devfreq0/cur_freq");
+                if (hz > 1_000_000L) p.gpuMhz = (int) (hz / 1_000_000L);
+                else if (hz > 10_000L) p.gpuMhz = (int) (hz / 1_000L);
+                else if (hz > 0L) p.gpuMhz = (int) hz;
+            }
+            p.gpuLoadPct = readFirstInt("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage");
+            if (p.gpuMhz <= 0 && p.gpuLoadPct < 0) sysGpuBlocked = true;
         }
-        p.gpuLoadPct = readFirstInt("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage");
 
         long rssPages = readSelfRssPages();
         if (rssPages > 0) p.appRamMb = (int) ((rssPages * 4096L) / (1024L * 1024L));
@@ -1368,51 +1538,76 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         long renderFps = parseLong(value(stats, "fps", "0"));
         long gameFps = parseLong(value(stats, "game_fps", "0"));
         long pcFramesVal = parseLong(value(stats, "pc_frames", "0"));
-        long shownFps = pcFramesVal > 0L ? gameFps : renderFps;
-        long frameTenths = parseLong(value(stats, "frame_tenths_ms", "0"));
+        if (!bootTrialCleared && pcFramesVal >= 120L) {
+            clearBootTrial();
+        }
+        long renderTenths = parseLong(value(stats, "render_tenths_ms", "0"));
+        long gpuTenths = parseLong(value(stats, "gpu_tenths_ms", "0"));
+        /* El FPS que ve el usuario es el del render loop (presentacion real).
+           El contador anterior mezclaba frames nuevos del juego con frames
+           presentados y mostraba "29/60" cuando ambos iban a 60 desfasados. */
+        long shownFps = renderFps;
         String fps = String.valueOf(shownFps);
+        if (inGameOverlay != null && inGameOverlay.isOpen()) {
+            String tel = shownFps + " FPS"
+                    + (renderTenths > 0L ? String.format(Locale.US, " · CPU %.1fms", renderTenths / 10.0) : "")
+                    + (gpuTenths > 0L ? String.format(Locale.US, " · GPU %.1fms", gpuTenths / 10.0) : "");
+            inGameOverlay.updateTelemetry(tel, Native.LOADED ? Native.diagSummary() : "");
+        }
         if (fpsBadgeView != null) {
             if (cfg.showFpsCounter) {
-                int fpsColor = shownFps >= 50L ? 0xFF5CE68C : (shownFps >= 30L ? 0xFFFFC857 : 0xFFFF6B6B);
+                int fpsColor = shownFps >= 45L ? 0xFF5CE68C : (shownFps >= 25L ? 0xFFFFC857 : 0xFFFF6B6B);
                 SpannableStringBuilder bar = new SpannableStringBuilder();
-                if (cfg.perfStyle == GameConfig.PERF_STYLE_DETAILED && pcFramesVal > 0L && renderFps > 0L) {
-                    appendColored(bar, shownFps + "/" + renderFps + " FPS", fpsColor);
+                if (cfg.perfStyle == GameConfig.PERF_STYLE_DETAILED && pcFramesVal > 0L && gameFps > 0L
+                        && gameFps < renderFps - 2L) {
+                    appendColored(bar, shownFps + " FPS (" + gameFps + ")", fpsColor);
                 } else {
                     appendColored(bar, shownFps + " FPS", fpsColor);
                 }
-                if (cfg.perfStyle != GameConfig.PERF_STYLE_FPS_ONLY && perf != null) {
-                    if (cfg.perfShowCpu && (perf.cpuMaxMhz > 0 || perf.cpuLoadPct >= 0)) {
-                        appendColored(bar, " · CPU ", 0xFF8FB4FF);
+                if (cfg.perfStyle != GameConfig.PERF_STYLE_FPS_ONLY) {
+                    boolean detailed = (cfg.perfStyle == GameConfig.PERF_STYLE_DETAILED);
+                    if (shownFps > 0L) {
+                        double frameMs = 1000.0 / Math.max(1L, shownFps);
+                        appendColored(bar, String.format(Locale.US, " | %.1fms", frameMs), 0xFFD6D1C9);
+                    }
+                    if (perf != null && cfg.perfShowCpu && (perf.cpuMaxMhz > 0 || perf.cpuLoadPct >= 0 || renderTenths > 0L)) {
+                        appendColored(bar, " | CPU ", 0xFFF2ECE1);
                         StringBuilder cpuVal = new StringBuilder();
                         if (perf.cpuMaxMhz >= 1000) {
                             cpuVal.append(String.format(Locale.US, "%.2fG", perf.cpuMaxMhz / 1000.0));
                         } else if (perf.cpuMaxMhz > 0) {
                             cpuVal.append(perf.cpuMaxMhz).append("M");
                         }
-                        if (perf.cpuLoadPct >= 0 && (cfg.perfStyle == GameConfig.PERF_STYLE_DETAILED || cpuVal.length() == 0 || cfg.perfStyle == GameConfig.PERF_STYLE_BAR)) {
+                        if (perf.cpuLoadPct >= 0) {
                             if (cpuVal.length() > 0) cpuVal.append(' ');
                             cpuVal.append(perf.cpuLoadPct).append('%');
                         }
+                        if (detailed && renderTenths > 0L) {
+                            if (cpuVal.length() > 0) cpuVal.append(' ');
+                            cpuVal.append(String.format(Locale.US, "%.1fms", renderTenths / 10.0));
+                        } else if (cpuVal.length() == 0 && renderTenths > 0L) {
+                            cpuVal.append(String.format(Locale.US, "%.1fms", renderTenths / 10.0));
+                        }
                         appendColored(bar, cpuVal.toString(), 0xFFE6EDF7);
                     }
-                    if (cfg.perfShowGpu) {
-                        appendColored(bar, " · GPU ", 0xFFC59BFF);
-                        if (perf.gpuMhz > 0) {
-                            String gpuStr = perf.gpuMhz + "M"
-                                    + (perf.gpuLoadPct >= 0 ? " " + perf.gpuLoadPct + "%" : "");
-                            if (cfg.perfStyle == GameConfig.PERF_STYLE_DETAILED && frameTenths > 0L) {
-                                gpuStr += String.format(Locale.US, " %.1fms", frameTenths / 10.0);
-                            }
-                            appendColored(bar, gpuStr, 0xFFE6EDF7);
-                        } else {
-                            String ft = String.format(Locale.US, "%.1fms", frameTenths / 10.0);
-                            appendColored(bar, ft, 0xFFE6EDF7);
+                    if (cfg.perfShowGpu && ((perf != null && (perf.gpuMhz > 0 || perf.gpuLoadPct >= 0)) || gpuTenths > 0L)) {
+                        appendColored(bar, " | GPU ", 0xFFF2ECE1);
+                        StringBuilder gpuVal = new StringBuilder();
+                        if (perf != null && perf.gpuMhz > 0) gpuVal.append(perf.gpuMhz).append('M');
+                        if (perf != null && perf.gpuLoadPct >= 0) {
+                            if (gpuVal.length() > 0) gpuVal.append(' ');
+                            gpuVal.append(perf.gpuLoadPct).append('%');
                         }
+                        if ((detailed || gpuVal.length() == 0) && gpuTenths > 0L) {
+                            if (gpuVal.length() > 0) gpuVal.append(' ');
+                            gpuVal.append(String.format(Locale.US, "%.1fms", gpuTenths / 10.0));
+                        }
+                        appendColored(bar, gpuVal.toString(), 0xFFE6EDF7);
                     }
-                    if (cfg.perfShowRam && (perf.appRamMb > 0 || perf.sysTotalMb > 0)) {
-                        appendColored(bar, " · RAM ", 0xFF7CE8D8);
+                    if (perf != null && cfg.perfShowRam && (perf.appRamMb > 0 || perf.sysTotalMb > 0)) {
+                        appendColored(bar, " | RAM ", 0xFFF2ECE1);
                         String ramStr;
-                        if (cfg.perfStyle == GameConfig.PERF_STYLE_DETAILED && perf.appRamMb > 0 && perf.sysTotalMb > 0) {
+                        if (detailed && perf.appRamMb > 0 && perf.sysTotalMb > 0) {
                             ramStr = perf.appRamMb + "M ("
                                     + String.format(Locale.US, "%.1f/%.1fG", perf.sysUsedMb / 1024.0, perf.sysTotalMb / 1024.0) + ")";
                         } else if (perf.appRamMb > 0 && perf.sysTotalMb > 0) {
@@ -1425,15 +1620,19 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                         }
                         appendColored(bar, ramStr, 0xFFE6EDF7);
                     }
-                    if ((cfg.perfShowTemp || cfg.perfStyle == GameConfig.PERF_STYLE_DETAILED) && perf.tempC > 0f) {
-                        int tCol = perf.tempC >= 43f ? 0xFFFF6B6B : (perf.tempC >= 38f ? 0xFFFFC857 : 0xFF9BE7FF);
-                        appendColored(bar, String.format(Locale.US, " · %.0f°C", perf.tempC), tCol);
+                    if (perf != null && (cfg.perfShowTemp || detailed) && perf.tempC > 0f) {
+                        int tCol = perf.tempC >= 43f ? 0xFFFF6B6B : (perf.tempC >= 38f ? 0xFFFFC857 : 0xFFE6EDF7);
+                        appendColored(bar, String.format(Locale.US, " | %.0f\u00B0C", perf.tempC), tCol);
                     }
                 }
                 fpsBadgeView.setText(bar);
-                fpsBadgeView.setVisibility(View.VISIBLE);
-            } else {
+                if (fpsBadgeView.getVisibility() != View.VISIBLE) {
+                    fpsBadgeView.setVisibility(View.VISIBLE);
+                    fpsBadgeView.post(this::syncPadHudAvoidance);
+                }
+            } else if (fpsBadgeView.getVisibility() != View.GONE) {
                 fpsBadgeView.setVisibility(View.GONE);
+                syncPadHudAvoidance();
             }
         }
         if (hudView == null) return;
@@ -1474,12 +1673,15 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                 .append(" · ").append(runtimeTag).append('\n');
         sb.append(cfg.rendererName()).append(" · ").append(cfg.scalePercent).append("%");
         sb.append(" · cap ").append(cfg.fpsCap == 0 ? "off" : cfg.fpsCap + " fps").append('\n');
-        sb.append("fps ").append(shownFps).append(" (gl ").append(renderFps).append("Hz)  surface ")
-                .append(w).append('x').append(h).append('\n');
+        sb.append("fps ").append(shownFps)
+                .append(" (juego ").append(gameFps)
+                .append(" · CPU ").append(renderTenths > 0 ? String.format(Locale.US, "%.1fms", renderTenths / 10.0) : "--")
+                .append(" · GPU ").append(gpuTenths > 0 ? String.format(Locale.US, "%.1fms", gpuTenths / 10.0) : "--")
+                .append(")  surface ").append(w).append('x').append(h).append('\n');
         if (perf != null) {
             sb.append("cpu ").append(perf.cpuMaxMhz > 0 ? perf.cpuMaxMhz + "MHz" : "--")
                     .append(perf.cpuLoadPct >= 0 ? " (" + perf.cpuLoadPct + "%)" : "")
-                    .append(" · gpu ").append(perf.gpuMhz > 0 ? perf.gpuMhz + "MHz" : String.format(Locale.US, "%.1fms", frameTenths / 10.0));
+                    .append(" · gpu ").append(perf.gpuMhz > 0 ? perf.gpuMhz + "MHz" : "--");
             if (perf.appRamMb > 0) sb.append(" · ram ").append(perf.appRamMb).append("M");
             sb.append('\n');
         }
@@ -1706,13 +1908,17 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
     private void confirmAndExit() {
         if (exiting || isFinishing() || isDestroyed()) return;
+        if (inGameOverlay != null) {
+            inGameOverlay.openBackDock();
+            return;
+        }
         dismissExitDialog();
         input.releaseAll();
         if (Native.LOADED) Native.resetInput();
         exitDialog = new AlertDialog.Builder(this)
-                .setTitle(AppLang.t("Salir del juego", "Exit Game"))
-                .setMessage(AppLang.t("¿Cerrar Midnight Club II?", "Close Midnight Club II?"))
-                .setPositiveButton(AppLang.t("Salir", "Exit"), (d, w) -> performFullExit())
+                .setTitle(AppLang.t("Volver al Launcher", "Return to Launcher"))
+                .setMessage(AppLang.t("¿Cerrar la partida y regresar al Launcher?", "Close the game and return to the Launcher?"))
+                .setPositiveButton(AppLang.t("Volver al Launcher", "Return"), (d, w) -> performFullExit())
                 .setNegativeButton(AppLang.t("Cancelar", "Cancel"), (d, w) -> applyImmersiveMode())
                 .setOnDismissListener(d -> {
                     exitDialog = null;
@@ -1733,7 +1939,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
-    /** Cierra el motor nativo y finaliza la app completamente para poder reabrirla limpia. */
+    /** Cierra el motor nativo, regresa al Launcher y finaliza solo el proceso :game
+     *  para liberar toda la RAM y que la siguiente partida arranque 100% limpia. */
     private void performFullExit() {
         if (exiting) return;
         exiting = true;
@@ -1741,6 +1948,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         dismissKeyboard();
         stopHud();
         releaseMusic();
+        abandonGameAudioFocus();
         releaseMulticastLock();
         input.releaseAll();
         if (Native.LOADED) {
@@ -1753,7 +1961,9 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         Thread t = new Thread(() -> {
             try {
                 if (Native.LOADED) {
+                    Native.flushSessionLog();
                     Native.shutdown();
+                    Native.flushSessionLog();
                 }
             } catch (Throwable ignored) {
             } finally {
@@ -1765,19 +1975,41 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
         Thread finisher = new Thread(() -> {
             try {
-                done.await(1600L, java.util.concurrent.TimeUnit.MILLISECONDS);
+                done.await(3000L, java.util.concurrent.TimeUnit.MILLISECONDS);
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
             }
+            clearBootTrial();
+            CrashReporter.markGameSessionCleanExit(getApplicationContext());
+            try {
+                Uri syncTree = GameDataManager.loadTree(getApplicationContext());
+                if (syncTree != null) {
+                    GameDataManager.syncSavesFromLocalToSaf(getApplicationContext(), syncTree);
+                }
+            } catch (Throwable ignored) {}
+            final java.util.concurrent.CountDownLatch launched = new java.util.concurrent.CountDownLatch(1);
             mainHandler.post(() -> {
                 try {
-                    finishAndRemoveTask();
+                    Intent i = new Intent(GameActivity.this, MainActivity.class);
+                    i.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
+                            | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                            | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
                 } catch (Throwable ignored) {
-                    finish();
                 }
-                finishAffinity();
-                System.exit(0);
+                finish();
+                overridePendingTransition(0, 0);
+                launched.countDown();
             });
+            try {
+                launched.await(500L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            /* Esperar entrega del foco a MainActivity y matar solo el proceso :game
+               (fuera de mainHandler para que onDestroy no lo cancele). */
+            sleepQuietly(250L);
+            android.os.Process.killProcess(android.os.Process.myPid());
         }, "mc2-exit-finish");
         finisher.setDaemon(true);
         finisher.start();
@@ -1852,11 +2084,40 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         }
         String src = event.getDeviceId() >= 0 ? "key-" + event.getDeviceId() : "key";
         int keyCode = event.getKeyCode();
+        boolean fromRealPad = GamepadUtils.isRealGamepadEvent(event);
+        if (keyCode == KeyEvent.KEYCODE_BUTTON_MODE) {
+            if (down) {
+                if (velocityPad != null && velocityPad.isEditMode()) exitPadEditMode(true);
+                else if (inGameOverlay != null) inGameOverlay.handleBack();
+            }
+            return true;
+        }
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            boolean menuOpen = inGameOverlay != null && inGameOverlay.isOpen();
+            boolean editing = velocityPad != null && velocityPad.isEditMode();
+            if (fromRealPad && !menuOpen && !editing) {
+                int target = gpRemap != null ? gpRemap.translate(KeyEvent.KEYCODE_BUTTON_SELECT)
+                        : KeyEvent.KEYCODE_BUTTON_SELECT;
+                return applyGamepadButton(src, target, down, isModernControls());
+            }
+            if (down) {
+                if (editing) exitPadEditMode(true);
+                else if (inGameOverlay != null) inGameOverlay.handleBack();
+            }
+            return true;
+        }
+        if (inGameOverlay != null && inGameOverlay.isOpen()) {
+            return inGameOverlay.handleKeyEvent(event);
+        }
+        if (velocityPad != null && velocityPad.isEditMode()) {
+            return true;
+        }
         if (isGamepadSource(event)) {
-            if (!gamepadDetected && XboxControls.isPhysicalGamepad(event.getDevice())) {
+            if (!gamepadDetected && GamepadUtils.isRealPhysicalGamepad(event.getDevice())) {
                 syncGamepadPresence(false);
             }
-            if (applyGamepadButton(src, keyCode, down, isModernControls())) {
+            int mappedKey = (fromRealPad && gpRemap != null) ? gpRemap.translate(keyCode) : keyCode;
+            if (applyGamepadButton(src, mappedKey, down, isModernControls())) {
                 return true;
             }
         }
@@ -1981,7 +2242,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         boolean isPadMotion = (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
                 || (src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD;
         if (isPadMotion && event.getActionMasked() == MotionEvent.ACTION_MOVE) {
-            if (!gamepadDetected && XboxControls.isPhysicalGamepad(event.getDevice())) {
+            if (inGameOverlay != null && inGameOverlay.isOpen()) return true;
+            if (!gamepadDetected && GamepadUtils.isRealPhysicalGamepad(event.getDevice())) {
                 syncGamepadPresence(false);
             }
             float lx = event.getAxisValue(MotionEvent.AXIS_X);
@@ -1993,33 +2255,55 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             float rt = Math.max(event.getAxisValue(MotionEvent.AXIS_RTRIGGER),
                     event.getAxisValue(MotionEvent.AXIS_GAS));
 
-            final float steerDead = 0.25f;
-            final float leanDead = 0.35f;
-            final float trigDead = 0.25f;
+            // Deadzone radial configurable con histéresis (0.04) para evitar jitter cerca del umbral
+            float dead = cfg != null ? Math.max(0.05f, Math.min(0.45f, cfg.stickDeadzone / 100f)) : 0.15f;
+            float relDead = Math.max(0.02f, dead - 0.04f);
+            float mag = (float) Math.hypot(lx, ly);
+            float steerThL = padLxLeft ? relDead : dead;
+            float steerThR = padLxRight ? relDead : dead;
+            float leanThU = padLyUp ? Math.max(0.20f, relDead) : Math.max(0.32f, dead);
+            float leanThD = padLyDown ? Math.max(0.20f, relDead) : Math.max(0.32f, dead);
+
+            boolean nextL = mag > relDead && lx < -steerThL;
+            boolean nextR = mag > relDead && lx > steerThR;
+            boolean nextU = mag > relDead && ly < -leanThU;
+            boolean nextD = mag > relDead && ly > leanThD;
+            padLxLeft = nextL; padLxRight = nextR; padLyUp = nextU; padLyDown = nextD;
+
+            input.set("pad-lx", DIK_A, nextL);
+            input.set("pad-lx", DIK_LEFT, nextL);
+            input.set("pad-lx", DIK_D, nextR);
+            input.set("pad-lx", DIK_RIGHT, nextR);
+            input.set("pad-ly", DIK_W, nextU);
+            input.set("pad-ly", DIK_S, nextD);
+
             final float hatDead = 0.50f;
-
-            input.set("pad-lx", DIK_A, lx < -steerDead);
-            input.set("pad-lx", DIK_LEFT, lx < -steerDead);
-            input.set("pad-lx", DIK_D, lx > steerDead);
-            input.set("pad-lx", DIK_RIGHT, lx > steerDead);
-
-            input.set("pad-ly", DIK_W, ly < -leanDead);
-            input.set("pad-ly", DIK_S, ly > leanDead);
-
             input.set("pad-hat-y", DIK_SEMICOLON, hatY < -hatDead);
             input.set("pad-hat-y", DIK_UP, hatY < -hatDead);
             input.set("pad-hat-y", DIK_APOSTROPHE, hatY > hatDead);
             input.set("pad-hat-y", DIK_DOWN, hatY > hatDead);
-
             input.set("pad-hat-x", DIK_MINUS, hatX < -hatDead);
             input.set("pad-hat-x", DIK_LEFT, hatX < -hatDead);
             input.set("pad-hat-x", DIK_EQUALS, hatX > hatDead);
             input.set("pad-hat-x", DIK_RIGHT, hatX > hatDead);
 
+            float rtTh = padRtHeld ? 0.14f : 0.22f;
+            float ltTh = padLtHeld ? 0.14f : 0.22f;
+            padRtHeld = rt > rtTh;
+            padLtHeld = lt > ltTh;
             boolean modern = isModernControls();
-            // Moderno: RT=Gas / LT=Freno · Clásico PS2/Xbox: RT=Nitro / LT=Mirar atrás
-            input.set("pad-rt", modern ? DIK_UP : DIK_X, rt > trigDead);
-            input.set("pad-lt", modern ? DIK_DOWN : DIK_NUMPAD0, lt > trigDead);
+            input.set("pad-rt", modern ? DIK_UP : DIK_X, padRtHeld);
+            input.set("pad-lt", modern ? DIK_DOWN : DIK_NUMPAD0, padLtHeld);
+
+            // Stick derecho -> cámara/ratón opcional cuando esté habilitado
+            float rx = event.getAxisValue(MotionEvent.AXIS_Z);
+            if (Math.abs(rx) < 0.05f) rx = event.getAxisValue(MotionEvent.AXIS_RX);
+            float ry = event.getAxisValue(MotionEvent.AXIS_RZ);
+            if (Math.abs(ry) < 0.05f) ry = event.getAxisValue(MotionEvent.AXIS_RY);
+            if (Native.LOADED && (Math.abs(rx) > dead || Math.abs(ry) > dead)) {
+                Native.mouseEvent(Native.gameWidth() / 2, Native.gameHeight() / 2,
+                        Math.round(rx * 14f), Math.round(ry * 14f), false, 0);
+            }
             return true;
         }
         return super.dispatchGenericMotionEvent(event);

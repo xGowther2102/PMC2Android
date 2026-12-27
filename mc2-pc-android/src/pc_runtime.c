@@ -94,6 +94,230 @@ static void log_unlock(void) {
 }
 #endif
 
+/* ================================================================
+ * Async 64 KB Session Log Ring Buffer + Lock-Free Crash Snapshot
+ * Flushed ONLY on a low-priority background thread or at load/exit/crash
+ * boundaries (ZERO disk I/O per frame). Active in Release builds too.
+ * ================================================================ */
+
+#define MC2_SESSION_RING_SIZE   (64u * 1024u)
+#define MC2_SESSION_LOG_MAX     (1024u * 1024u)
+#define MC2_CRASH_RING_SLOTS    8u
+#define MC2_CRASH_RING_LINE_LEN 128u
+
+static char g_session_log_path[512] = "";
+static char g_session_log_prev_path[512] = "";
+static char g_session_ring[MC2_SESSION_RING_SIZE];
+static uint32_t g_session_head = 0u;
+static uint32_t g_session_tail = 0u;
+static uint32_t g_session_dropped = 0u;
+static uint64_t g_session_boot_ms = 0u;
+static int g_session_thread_started = 0;
+static volatile int g_session_thread_stop = 0;
+static volatile int g_session_flush_req = 0;
+static volatile uint32_t g_session_bytes_written = 0u;
+
+/* Pre-flattened lock-free snapshot buffer for async-signal-safe crash handler. */
+static char g_crash_flat_ring[MC2_CRASH_RING_SLOTS * MC2_CRASH_RING_LINE_LEN + 1u];
+static volatile uint32_t g_crash_guest_esp = 0u;
+static volatile uint32_t g_crash_last_icall = 0u;
+static volatile uint32_t g_crash_builtin_mask = 0u;
+static volatile uint32_t g_crash_trainer_mask = 0u;
+static volatile int g_crash_mc2hook_enabled = 0;
+static volatile int g_crash_mod_fd_count = 0;
+
+static uint64_t session_wall_ms(void) {
+#if defined(_WIN32)
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+#endif
+}
+
+static void session_ring_append_locked(const char *msg) {
+    if (!msg || !*msg) return;
+    if (g_session_boot_ms == 0u) g_session_boot_ms = session_wall_ms();
+    uint64_t rel_ms = session_wall_ms() - g_session_boot_ms;
+    char line[320];
+    int n = snprintf(line, sizeof(line), "[%llu.%03llu] %s\n",
+                     (unsigned long long)(rel_ms / 1000ULL),
+                     (unsigned long long)(rel_ms % 1000ULL),
+                     msg);
+    if (n <= 0) return;
+    uint32_t len = (uint32_t)((n >= (int)sizeof(line)) ? ((int)sizeof(line) - 1) : n);
+    if (line[len - 1] != '\n') line[len - 1] = '\n';
+
+    uint32_t used = g_session_head - g_session_tail;
+    if (len > MC2_SESSION_RING_SIZE) {
+        g_session_dropped += len;
+        return;
+    }
+    if (used + len > MC2_SESSION_RING_SIZE) {
+        uint32_t drop = (used + len) - MC2_SESSION_RING_SIZE;
+        g_session_tail += drop;
+        g_session_dropped += drop;
+    }
+    for (uint32_t i = 0; i < len; i++) {
+        g_session_ring[(g_session_head + i) % MC2_SESSION_RING_SIZE] = line[i];
+    }
+    g_session_head += len;
+}
+
+static void crash_flat_ring_rebuild_locked(void) {
+    size_t pos = 0;
+    size_t cap = sizeof(g_crash_flat_ring) - 1u;
+    uint32_t total = g_log_ring_head;
+    uint32_t start = (total > MC2_CRASH_RING_SLOTS) ? (total - MC2_CRASH_RING_SLOTS) : 0u;
+    for (uint32_t i = start; i < total && pos + 2u < cap; i++) {
+        const char *s = g_log_ring[i % MC2_CRASH_RING_SLOTS];
+        size_t slen = strnlen(s, MC2_CRASH_RING_LINE_LEN - 1u);
+        if (pos + slen + 1u > cap) slen = cap - pos - 1u;
+        memcpy(g_crash_flat_ring + pos, s, slen);
+        pos += slen;
+        g_crash_flat_ring[pos++] = '\n';
+    }
+    g_crash_flat_ring[pos] = '\0';
+}
+
+static void session_flush_to_disk(void) {
+    if (!g_session_log_path[0]) return;
+    char chunk[4096];
+    for (;;) {
+        uint32_t n = 0;
+        log_lock();
+        uint32_t avail = g_session_head - g_session_tail;
+        if (avail > sizeof(chunk)) avail = (uint32_t)sizeof(chunk);
+        for (uint32_t i = 0; i < avail; i++) {
+            chunk[i] = g_session_ring[(g_session_tail + i) % MC2_SESSION_RING_SIZE];
+        }
+        g_session_tail += avail;
+        n = avail;
+        uint32_t dropped = g_session_dropped;
+        if (n > 0) g_session_dropped = 0u;
+        log_unlock();
+
+        if (n == 0) break;
+        if (g_session_bytes_written + n > MC2_SESSION_LOG_MAX && g_session_log_prev_path[0]) {
+            remove(g_session_log_prev_path);
+            rename(g_session_log_path, g_session_log_prev_path);
+            g_session_bytes_written = 0u;
+        }
+        FILE *f = fopen(g_session_log_path, "ab");
+        if (!f) break;
+        if (dropped > 0u) {
+            char warn[96];
+            int wn = snprintf(warn, sizeof(warn), "[LOG] ring dropped %u bytes\n", dropped);
+            if (wn > 0) {
+                fwrite(warn, 1, (size_t)wn, f);
+                g_session_bytes_written += (uint32_t)wn;
+            }
+        }
+        size_t w = fwrite(chunk, 1, n, f);
+        g_session_bytes_written += (uint32_t)w;
+        fclose(f);
+        if (n < sizeof(chunk)) break;
+    }
+}
+
+#if !defined(_WIN32)
+static pthread_t g_session_thread;
+static void *session_log_thread_main(void *arg) {
+    (void)arg;
+    while (!g_session_thread_stop) {
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = 250000000L; /* 250ms idle poll, zero impact on game thread */
+        nanosleep(&ts, NULL);
+        if (g_session_flush_req || (g_session_head - g_session_tail) >= 4096u) {
+            g_session_flush_req = 0;
+            session_flush_to_disk();
+        }
+    }
+    session_flush_to_disk();
+    return NULL;
+}
+#endif
+
+static void pc_event_log(const char *line) {
+    if (!line || !*line) return;
+    log_lock();
+    uint32_t slot = g_log_ring_head % 8u;
+    strncpy(g_log_ring[slot], line, 127);
+    g_log_ring[slot][127] = '\0';
+    g_log_ring_head++;
+    crash_flat_ring_rebuild_locked();
+    session_ring_append_locked(line);
+    log_unlock();
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "MC2PC", "%s", line);
+#endif
+}
+
+static void pc_event_logf(const char *fmt, ...) {
+    char tmp[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    pc_event_log(tmp);
+}
+
+static int g_session_log_initialized = 0;
+
+void mc2_pc_set_log_dir(const char *dir) {
+    if (!dir || !*dir) return;
+    char next_path[512];
+    snprintf(next_path, sizeof(next_path), "%s/mc2_session.log", dir);
+    log_lock();
+    if (g_session_log_initialized && strcmp(g_session_log_path, next_path) == 0) {
+        log_unlock();
+        return;
+    }
+    g_session_log_initialized = 1;
+    snprintf(g_session_log_path, sizeof(g_session_log_path), "%s", next_path);
+    snprintf(g_session_log_prev_path, sizeof(g_session_log_prev_path), "%s/mc2_session.prev.log", dir);
+    log_unlock();
+#if !defined(_WIN32)
+    mkdir(dir, 0770);
+#endif
+    /* Rotate previous session log once at startup. */
+    struct stat st;
+    if (stat(g_session_log_path, &st) == 0 && st.st_size > 0) {
+        remove(g_session_log_prev_path);
+        rename(g_session_log_path, g_session_log_prev_path);
+    }
+    g_session_bytes_written = 0u;
+    g_session_boot_ms = session_wall_ms();
+#if !defined(_WIN32)
+    if (!g_session_thread_started) {
+        g_session_thread_stop = 0;
+        if (pthread_create(&g_session_thread, NULL, session_log_thread_main, NULL) == 0) {
+            g_session_thread_started = 1;
+        }
+    }
+#endif
+    pc_event_logf("[BOOT] session log initialized: %s", g_session_log_path);
+    g_session_flush_req = 1;
+}
+
+void mc2_pc_flush_session_log(void) {
+    session_flush_to_disk();
+}
+
+const char *mc2_pc_get_crash_snapshot(uint32_t *out_esp, uint32_t *out_last_icall,
+                                      uint32_t *out_builtin_mask, uint32_t *out_trainer_mask,
+                                      int *out_mc2hook_enabled, int *out_mod_fds) {
+    if (out_esp) *out_esp = g_crash_guest_esp;
+    if (out_last_icall) *out_last_icall = g_crash_last_icall;
+    if (out_builtin_mask) *out_builtin_mask = g_crash_builtin_mask;
+    if (out_trainer_mask) *out_trainer_mask = g_crash_trainer_mask;
+    if (out_mc2hook_enabled) *out_mc2hook_enabled = g_crash_mc2hook_enabled;
+    if (out_mod_fds) *out_mod_fds = g_crash_mod_fd_count;
+    return g_crash_flat_ring;
+}
+
 static void pc_record_log(const char *fmt, ...) {
     char tmp[256];
     va_list ap;
@@ -106,6 +330,8 @@ static void pc_record_log(const char *fmt, ...) {
     memcpy(g_log_ring[slot], tmp, 127);
     g_log_ring[slot][127] = '\0';
     g_log_ring_head++;
+    crash_flat_ring_rebuild_locked();
+    session_ring_append_locked(tmp);
     log_unlock();
 
     /* El destino de diagnostico es logcat. Escribir en /sdcard/Games/... era
@@ -512,8 +738,8 @@ static inline void guest_write16(uint32_t va, uint16_t v) {
 
 #define HEAP_MAGIC 0x4D433248u /* 'MC2H' */
 
-#define NUM_FREELISTS 21
-/* Buckets for aligned sizes: 16B up to 16MB (powers of two: 16u << idx) */
+#define NUM_FREELISTS 25
+/* Buckets for aligned sizes: 16B up to 256MB (powers of two: 16u << idx) */
 static uint32_t g_freelists[NUM_FREELISTS] = {0};
 
 static inline int get_freelist_idx(uint32_t aligned) {
@@ -587,6 +813,15 @@ static int guest_free_locked(uint32_t va) {
 
     if (hdr_va + 16u + aligned == g_heap_cursor) {
         g_heap_cursor = hdr_va;
+#if !defined(_WIN32)
+        if (aligned >= 4u * 1024u * 1024u) {
+            uintptr_t p0 = ((uintptr_t)(g_guest_base + hdr_va) + 4095u) & ~(uintptr_t)4095u;
+            uintptr_t p1 = ((uintptr_t)(g_guest_base + hdr_va + 16u + aligned)) & ~(uintptr_t)4095u;
+            if (p1 > p0) {
+                madvise((void *)p0, (size_t)(p1 - p0), MADV_DONTNEED);
+            }
+        }
+#endif
         return 1;
     }
 
@@ -923,12 +1158,15 @@ typedef struct {
     long long size;
     int used;       /* el juego abrio este archivo al menos una vez */
     int opens;      /* aperturas acumuladas */
+    int is_mod;     /* 1 si proviene de ModManager (archivo o override) */
 } Mc2DataFd;
 
 static Mc2DataFd g_data_fds[MC2_MAX_DATA_FDS];
 static int g_data_fd_count = 0;
 static int g_data_fd_log_count = 0;
 static int g_data_fd_rejected = 0;
+static int g_data_fd_mod_count = 0;
+static volatile long long g_data_fd_total_opens = 0;
 
 static void normalize_data_path(const char *in, char *out, size_t out_sz) {
     size_t i = 0;
@@ -950,18 +1188,20 @@ static int is_pc_patch_path(const char *norm) {
         || strncmp(norm, "mc2patch/", 9) == 0;
 }
 
-void mc2_pc_register_data_fd(const char *relative_path, int fd, long long size) {
-    if (!relative_path || fd < 0) return;
+int mc2_pc_register_data_fd_ex(const char *relative_path, int fd, long long size, int is_mod) {
+    if (!relative_path || fd < 0) return g_data_fd_count;
     char norm[256];
     normalize_data_path(relative_path, norm, sizeof(norm));
     if (is_pc_patch_path(norm)) {
         PORTDBG("[DATA] EXCLUIDO deliberadamente (parche de PC): %s", norm);
-        return;
+        return g_data_fd_count;
     }
-    if (!*norm) return;
+    if (!*norm) return g_data_fd_count;
 
+    int mod_flag = is_mod ? 1 : 0;
     for (int i = 0; i < g_data_fd_count; i++) {
         if (strcmp(g_data_fds[i].path, norm) != 0) continue;
+        int prev_mod = g_data_fds[i].is_mod;
 #if defined(_WIN32)
         if (g_data_fds[i].fd >= 0) _close(g_data_fds[i].fd);
         g_data_fds[i].fd = _dup(fd);
@@ -972,14 +1212,22 @@ void mc2_pc_register_data_fd(const char *relative_path, int fd, long long size) 
         g_data_fds[i].size = size;
         g_data_fds[i].used = 0;
         g_data_fds[i].opens = 0;
-        return;
+        g_data_fds[i].is_mod = mod_flag;
+        if (prev_mod != mod_flag) {
+            g_data_fd_mod_count += mod_flag ? 1 : -1;
+            if (g_data_fd_mod_count < 0) g_data_fd_mod_count = 0;
+            g_crash_mod_fd_count = g_data_fd_mod_count;
+        }
+        if (mod_flag) {
+            pc_event_logf("[MOD] registered override fd: %s (%lld B)", norm, size);
+        }
+        return g_data_fd_count;
     }
 
     if (g_data_fd_count >= MC2_MAX_DATA_FDS) {
         g_data_fd_rejected++;
-        PORTDBG("[DATA] ERROR limite de %d descriptores SAF alcanzado; "
-                "archivo NO disponible: %s", MC2_MAX_DATA_FDS, norm);
-        return;
+        pc_event_logf("[VFS] ERROR limit %d reached; dropped %s", MC2_MAX_DATA_FDS, norm);
+        return g_data_fd_count;
     }
     Mc2DataFd *e = &g_data_fds[g_data_fd_count++];
     memcpy(e->path, norm, sizeof(e->path));
@@ -991,13 +1239,23 @@ void mc2_pc_register_data_fd(const char *relative_path, int fd, long long size) 
     if (e->fd < 0) {
         g_data_fd_count--;
         g_data_fd_rejected++;
-        PORTDBG("[DATA] ERROR no se pudo duplicar el descriptor de %s (errno=%d)",
-                norm, errno);
-        return;
+        pc_event_logf("[VFS] ERROR dup failed for %s (errno=%d)", norm, errno);
+        return g_data_fd_count;
     }
     e->size = size;
     e->used = 0;
     e->opens = 0;
+    e->is_mod = mod_flag;
+    if (mod_flag) {
+        g_data_fd_mod_count++;
+        g_crash_mod_fd_count = g_data_fd_mod_count;
+        pc_event_logf("[MOD] registered mod fd: %s (%lld B)", norm, size);
+    }
+    return g_data_fd_count;
+}
+
+void mc2_pc_register_data_fd(const char *relative_path, int fd, long long size) {
+    (void)mc2_pc_register_data_fd_ex(relative_path, fd, size, 0);
 }
 
 const char *mc2_pc_data_usage_summary(void) {
@@ -1040,6 +1298,9 @@ void mc2_pc_clear_data_fds(void) {
     g_data_fd_count = 0;
     g_data_fd_log_count = 0;
     g_data_fd_rejected = 0;
+    g_data_fd_mod_count = 0;
+    g_data_fd_total_opens = 0;
+    g_crash_mod_fd_count = 0;
 }
 
 int mc2_pc_data_fd_count(void) {
@@ -1120,9 +1381,13 @@ static FILE *open_registered_data(const char *host_path, const char *mode) {
     }
     rewind(f);
     e->opens++;
+    g_data_fd_total_opens++;
     if (!e->used) {
         e->used = 1;
         g_data_fd_log_count++;
+        if (e->is_mod) {
+            pc_event_logf("[MOD] hit #%d: %s (%lld B)", e->opens, e->path, e->size);
+        }
         PORTDBG("[DATA] USADO #%d: %s (%lld bytes)",
                 g_data_fd_log_count, e->path, e->size);
     }
@@ -1161,7 +1426,7 @@ static long long probe_registered_data(const char *guest_path) {
 static Mc2HookConfig g_mc2hook = {
     0,      /* enabled */
     1,      /* open_spy */
-    1,      /* multi_dat */
+    0,      /* multi_dat */
     512,    /* reflection_res */
     1,      /* reflection_no_skip */
     1,      /* ai_player_models */
@@ -1184,6 +1449,8 @@ typedef struct {
 } Mc2BurnoutCache;
 static Mc2BurnoutCache g_burnout_cache[16];
 static int g_burnout_cache_count = 0;
+static int g_mc2hook_phys_applied = 0;
+static volatile int g_cheats_zero_burnout = 0;
 
 void mc2_pc_set_mc2hook_config(const Mc2HookConfig *cfg) {
     if (!cfg) return;
@@ -1196,8 +1463,24 @@ void mc2_pc_set_mc2hook_config(const Mc2HookConfig *cfg) {
     if (g_mc2hook.car_shadow_intensity > 2.0f)  g_mc2hook.car_shadow_intensity = 2.0f;
     if (g_mc2hook.draw_dist_mult < 0.5f)        g_mc2hook.draw_dist_mult = 0.5f;
     if (g_mc2hook.draw_dist_mult > 3.0f)        g_mc2hook.draw_dist_mult = 3.0f;
+    if (g_mc2hook.time_warp != g_mc2hook.time_warp) g_mc2hook.time_warp = 1.0f;
     if (g_mc2hook.time_warp < 0.25f)            g_mc2hook.time_warp = 0.25f;
     if (g_mc2hook.time_warp > 2.5f)             g_mc2hook.time_warp = 2.5f;
+    if (g_mc2hook.gravity != g_mc2hook.gravity) g_mc2hook.gravity = -9.8f;
+    if (g_mc2hook.gravity < -25.0f)             g_mc2hook.gravity = -25.0f;
+    if (g_mc2hook.gravity > -1.0f)              g_mc2hook.gravity = -1.0f;
+    if (g_guest_base != NULL && g_xbox_mem_offset != 0) {
+        if (g_mc2hook.enabled) {
+            MEMF(0x006449BCu) = g_mc2hook.gravity;
+            MEMF(0x006797F0u) = g_mc2hook.time_warp;
+            g_mc2hook_phys_applied = 1;
+        } else if (g_mc2hook_phys_applied) {
+            MEMF(0x006449BCu) = -9.8f;
+            MEMF(0x006797F0u) = 1.0f;
+            g_mc2hook_phys_applied = 0;
+        }
+    }
+    g_crash_mc2hook_enabled = g_mc2hook.enabled ? 1 : 0;
     g_burnout_cache_count = 0;
 }
 
@@ -1230,26 +1513,75 @@ int mc2hook_manual_reverse(void) {
 int mc2hook_expand_world(void) {
     return (g_mc2hook.enabled && g_mc2hook.expand_world) ? 1 : 0;
 }
+static int mc2_is_valid_mc2_archive_fd(const Mc2DataFd *e) {
+    if (!e || e->fd < 0 || !e->is_mod) return 0;
+    const char *base = strrchr(e->path, '/');
+    base = base ? (base + 1) : e->path;
+    if (strcasecmp(base, "unins000.dat") == 0) return 0;
+    if (strcasecmp(e->path, "assets_p.dat") == 0 ||
+        strcasecmp(e->path, "streams_pc.dat") == 0 ||
+        strstr(e->path, "_cpvs.dat") != NULL ||
+        strncmp(e->path, "texture_x/", 10) == 0) {
+        return 0;
+    }
+    size_t len = strlen(e->path);
+    int ext_ok = (len >= 5 && (strcasecmp(e->path + len - 4, ".dat") == 0 ||
+                               strcasecmp(e->path + len - 4, ".zip") == 0));
+    if (!ext_ok) return 0;
+
+    long long sz = e->size;
+    if (sz <= 0) {
+        struct stat st;
+        if (fstat(e->fd, &st) == 0 && st.st_size > 0) sz = (long long)st.st_size;
+    }
+    if (sz < 22) return 0;
+
+    unsigned char hdr[4] = {0};
+#if !defined(_WIN32)
+    ssize_t rn = pread(e->fd, hdr, 4, 0);
+    if (rn == 4 && memcmp(hdr, "Dave", 4) != 0 && memcmp(hdr, "DAVE", 4) != 0) {
+        /* Valid MC2 ZIP archive: PK\x05\x06 EOCD at size-0x16, no zipfile comment. */
+        unsigned char eocd[22] = {0};
+        if (pread(e->fd, eocd, 22, (off_t)(sz - 22)) != 22) return 0;
+        if (eocd[0] != 'P' || eocd[1] != 'K' || eocd[2] != 0x05 || eocd[3] != 0x06) return 0;
+        if (eocd[20] != 0 || eocd[21] != 0) return 0;
+        return 1;
+    }
+    return (rn == 4);
+#else
+    return 1;
+#endif
+}
+
+static int mc2_has_mod_archive_fd(void) {
+    if (g_data_fd_mod_count <= 0) return 0;
+    for (int i = 0; i < g_data_fd_count; i++) {
+        if (mc2_is_valid_mc2_archive_fd(&g_data_fds[i])) return 1;
+    }
+    return 0;
+}
+
 int mc2hook_multi_dat(void) {
-    return (g_mc2hook.enabled && g_mc2hook.multi_dat) ? 1 : 0;
+    return (mc2_has_mod_archive_fd() || (g_mc2hook.enabled && g_mc2hook.multi_dat)) ? 1 : 0;
 }
 float mc2hook_time_warp(void) {
     return g_mc2hook.enabled ? g_mc2hook.time_warp : 1.0f;
 }
 
 uint32_t mc2hook_next_extra_dat(int *cursor) {
-    if (!cursor || !mc2hook_multi_dat()) return 0u;
+    if (!cursor) return 0u;
+    if (g_data_fd_mod_count <= 0) {
+        *cursor = g_data_fd_count;
+        return 0u;
+    }
     for (int i = *cursor; i < g_data_fd_count; i++) {
-        const char *p = g_data_fds[i].path;
-        size_t len = strlen(p);
-        if (len >= 5 && strcasecmp(p + len - 4, ".dat") == 0 &&
-            strcasecmp(p, "assets_p.dat") != 0 &&
-            strcasecmp(p, "streams_pc.dat") != 0) {
-            *cursor = i + 1;
-            snprintf((char *)guest_ptr(GUEST_MC2HOOK_DAT_VA), 256, "%s", p);
-            PC_LOGI("[MC2HOOK] Multi-DAT montando archivo adicional: %s", p);
-            return GUEST_MC2HOOK_DAT_VA;
-        }
+        const Mc2DataFd *e = &g_data_fds[i];
+        if (!mc2_is_valid_mc2_archive_fd(e)) continue;
+        *cursor = i + 1;
+        snprintf((char *)guest_ptr(GUEST_MC2HOOK_DAT_VA), 256, "%s", e->path);
+        pc_event_logf("[MOD] mounting archive into 0x85D1C4: %s (%lld B)", e->path, e->size);
+        g_session_flush_req = 1;
+        return GUEST_MC2HOOK_DAT_VA;
     }
     *cursor = g_data_fd_count;
     return 0u;
@@ -1274,7 +1606,7 @@ void mc2hook_apply_burnout_fps_fix(uint32_t car_sim_va) {
     float scale = dt * 60.0f;
     MEMF(car_sim_va + 0x190u) = g_burnout_cache[idx].base190 * scale;
     MEMF(car_sim_va + 0x194u) = g_burnout_cache[idx].base194 * scale;
-    MEMF(car_sim_va + 0x198u) = g_burnout_cache[idx].base198 * scale;
+    MEMF(car_sim_va + 0x198u) = g_cheats_zero_burnout ? 0.0f : (g_burnout_cache[idx].base198 * scale);
 }
 
 static void mc2hook_apply_boot_patches(void) {
@@ -1308,6 +1640,792 @@ static void mc2hook_apply_boot_patches(void) {
     MEMF(0x00646DC8u) = 200.0f * g_mc2hook.draw_dist_mult;
     MEMF(0x00662C70u) = 25.0f * g_mc2hook.draw_dist_mult;
     MEMF(0x006797F0u) = g_mc2hook.time_warp;
+    g_mc2hook_phys_applied = 1;
+    g_crash_mc2hook_enabled = 1;
+}
+
+/* ================================================================
+ * Integrated MC2 PC Built-In Cheats & Live Trainer Engine
+ * All guest RAM writes execute exclusively on the guest thread inside
+ * mc2_pc_apply_cheats_tick() (called from Present()).
+ * ================================================================ */
+
+#define CHEAT_BUILTIN_STARPOWER        (1u << 0)
+#define CHEAT_BUILTIN_YERBAMATE        (1u << 1)
+#define CHEAT_BUILTIN_OPERATIONDOOM    (1u << 2)
+#define CHEAT_BUILTIN_UPUPDOWNDOWN     (1u << 3)
+#define CHEAT_BUILTIN_TUMBLER          (1u << 4)
+#define CHEAT_BUILTIN_STARLITE         (1u << 5)
+#define CHEAT_BUILTIN_HAPPYHOUR        (1u << 6)
+#define CHEAT_BUILTIN_AQUASPARK        (1u << 7)
+#define CHEAT_BUILTIN_UNLOCK_RACES     (1u << 8)
+#define CHEAT_BUILTIN_UNLOCK_CITIES    (1u << 9)
+#define CHEAT_BUILTIN_UNLOCK_VEHICLES  (1u << 10)
+#define CHEAT_BUILTIN_UNLOCK_CUSTOM    (1u << 11)
+#define CHEAT_BUILTIN_UNLOCK_ABILITIES (1u << 12)
+#define CHEAT_BUILTIN_ALL_MASK         0x1FFFu
+
+#define CHEAT_TRAINER_NOS_REFILL    (1u << 0)
+#define CHEAT_TRAINER_ZERO_BURNOUT  (1u << 1)
+#define CHEAT_TRAINER_NO_ARREST     (1u << 2)
+#define CHEAT_TRAINER_FREEZE_TIMER  (1u << 3)
+#define CHEAT_TRAINER_FREEZE_AI     (1u << 4)
+#define CHEAT_TRAINER_AUTOREPAIR    (1u << 5)
+#define CHEAT_TRAINER_SUPERGRIP     (1u << 6)
+#define CHEAT_TRAINER_SUPERACCEL    (1u << 7)
+#define CHEAT_TRAINER_ALL_MASK      0xFFu
+
+#define CHEAT_MASK_ALL_BUILTIN_BITS (0x4u | 0x400u | 0x10u | 0x3E2u | 0x1000u | 0x4000u | 0x8u | 0x2000u)
+
+typedef struct {
+    uint32_t builtin_mask;
+    uint32_t trainer_mask;
+    float ai_diff;
+    float game_speed;
+    float nitro_mult;
+    int traffic_density;
+    int ped_density;
+    int time_of_day;
+    int weather;
+} Mc2CheatsConfig;
+
+#ifndef _WIN32
+static pthread_mutex_t g_cheats_mutex = PTHREAD_MUTEX_INITIALIZER;
+static inline void cheats_lock(void) { pthread_mutex_lock(&g_cheats_mutex); }
+static inline void cheats_unlock(void) { pthread_mutex_unlock(&g_cheats_mutex); }
+#else
+static CRITICAL_SECTION g_cheats_cs;
+static volatile LONG g_cheats_cs_init = 0;
+static inline void cheats_lock(void) {
+    if (!g_cheats_cs_init) { InitializeCriticalSection(&g_cheats_cs); g_cheats_cs_init = 1; }
+    EnterCriticalSection(&g_cheats_cs);
+}
+static inline void cheats_unlock(void) { LeaveCriticalSection(&g_cheats_cs); }
+#endif
+
+static Mc2CheatsConfig g_cheats_cfg = {
+    0u, 0u, -1.0f, 0.0f, 1.0f, 4, 4, -1, -1
+};
+static uint32_t g_cheat_pending_actions = 0u;
+
+/* Guest-thread-only previous/cache state (never touched by UI thread). */
+static uint32_t g_cheat_prev_builtin = 0u;
+static uint32_t g_cheat_prev_trainer = 0u;
+static int g_cheat_prev_ai_diff_on = 0;
+static float g_cheat_prev_ai_diff = -1.0f;
+static int g_cheat_prev_speed_on = 0;
+static float g_cheat_prev_speed = 0.0f;
+static int g_cheat_prev_traffic_on = 0;
+static int g_cheat_prev_traffic = 4;
+static int g_cheat_prev_ped_on = 0;
+static int g_cheat_prev_ped = 4;
+static int g_cheat_prev_tod_on = 0;
+static int g_cheat_prev_tod = -1;
+static int g_cheat_prev_weather_on = 0;
+static int g_cheat_prev_weather = -1;
+
+static int g_cheat_timer_latched = 0;
+static uint32_t g_cheat_timer_rs = 0u;
+static uint32_t g_cheat_timer_idx = 0u;
+static float g_cheat_timer_val = 0.0f;
+
+static uint32_t g_cheat_burnout_va = 0u;
+static float g_cheat_burnout_base198 = 0.0f;
+static int g_cheat_burnout_saved = 0;
+
+typedef struct {
+    uint32_t va;
+    float base14;
+    float applied;
+    int active;
+} Mc2NitroMultCache;
+static Mc2NitroMultCache g_cheat_nitro_cache[4];
+
+typedef struct {
+    uint32_t va;
+    float base_val;
+    float applied_val;
+    int active;
+} Mc2FloatCheatCache;
+static Mc2FloatCheatCache g_cheat_grip_sim15c;
+static Mc2FloatCheatCache g_cheat_grip_ai1c;
+static Mc2FloatCheatCache g_cheat_grip_ai20;
+static Mc2FloatCheatCache g_cheat_accel_sim158;
+static Mc2FloatCheatCache g_cheat_accel_eng18;
+static uint32_t g_cheat_autorepair_dmg_va = 0u;
+static int g_cheat_autorepair_saved = 0;
+static uint8_t g_cheat_autorepair_orig44 = 1u;
+
+static inline int guest_heap_ptr_ok(uint32_t va) {
+    return va >= 0x02000000u && va < 0x3E000000u && (va & 3u) == 0u;
+}
+
+static inline int guest_heap_range_ok(uint32_t va, uint32_t bytes) {
+    return guest_heap_ptr_ok(va) && bytes <= (0x3E000000u - va);
+}
+
+static void mc2_cheats_get_player_chain(uint32_t *out_idx, uint32_t *out_rs,
+                                        uint32_t *out_sim, uint32_t *out_inert) {
+    uint32_t idx = MEM8(0x006C3421u) ? MEM32(0x006C3424u) : 0u;
+    if (out_idx) *out_idx = 0u;
+    if (out_rs) *out_rs = 0u;
+    if (out_sim) *out_sim = 0u;
+    if (out_inert) *out_inert = 0u;
+    if (idx >= 8u) return;
+    if (out_idx) *out_idx = idx;
+
+    if (out_rs) {
+        uint32_t game = MEM32(0x00697B88u);
+        if (guest_heap_range_ok(game, 0x08u)) {
+            uint32_t rs = MEM32(game + 0x04u);
+            if (guest_heap_range_ok(rs, 0x1000u)) *out_rs = rs;
+        }
+    }
+
+    if (out_sim || out_inert) {
+        uint32_t pmgr = MEM32(0x0069585Cu);
+        if (!guest_heap_range_ok(pmgr, 0x30u)) return;
+        uint32_t player = MEM32(pmgr + idx * 4u + 8u);
+        if (!guest_heap_range_ok(player, 0x48u)) return;
+        uint32_t raw_car = MEM32(player + 0x44u);
+        if (!guest_heap_ptr_ok(raw_car) || raw_car < 0x40u) return;
+        uint32_t car = raw_car - 0x40u;
+        if (!guest_heap_range_ok(car, 0x50u)) return;
+        uint32_t sim = MEM32(car + 0x48u);
+        if (!guest_heap_range_ok(sim, 0x1E0u)) return;
+        if (out_sim) *out_sim = sim;
+        if (out_inert) {
+            uint32_t col = MEM32(sim + 0x6Cu);
+            if (guest_heap_range_ok(col, 0x14u)) {
+                uint32_t inert = MEM32(col + 0x10u);
+                if (guest_heap_range_ok(inert, 0xA0u)) *out_inert = inert;
+            }
+        }
+    }
+}
+
+static void mc2_cheats_refill_nos_and_slip(uint32_t sim) {
+    if (!guest_heap_range_ok(sim, 0x1E0u)) return;
+    uint32_t nitro = MEM32(sim + 0x1D0u);
+    if (guest_heap_range_ok(nitro, 0x18u)) {
+        int16_t max_n = (int16_t)MEM16(nitro + 0x0Cu);
+        if (max_n > 0 && max_n <= 999) {
+            MEM16(nitro + 0x0Eu) = (uint16_t)max_n;
+        }
+    }
+    uint32_t ss = MEM32(sim + 0x1D4u);
+    if (guest_heap_range_ok(ss, 0x74u)) {
+        MEMF(ss + 0x68u) = 1.0f;
+        MEM8(ss + 0x71u) = 1u;
+    }
+}
+
+static void mc2_cheats_apply_unlock_bits(uint32_t mask) {
+    static const struct { uint32_t bit; uint32_t va; uint32_t flag; } kUnlocks[5] = {
+        { CHEAT_BUILTIN_UNLOCK_RACES,     0x006C2C66u, 0x20u  },
+        { CHEAT_BUILTIN_UNLOCK_CITIES,    0x006C2C67u, 0x40u  },
+        { CHEAT_BUILTIN_UNLOCK_VEHICLES,  0x006C2C68u, 0x80u  },
+        { CHEAT_BUILTIN_UNLOCK_CUSTOM,    0x006C2C69u, 0x100u },
+        { CHEAT_BUILTIN_UNLOCK_ABILITIES, 0x006C2C6Au, 0x200u },
+    };
+    int all_on = (mask & CHEAT_BUILTIN_UPUPDOWNDOWN) != 0u;
+    uint32_t flags = MEM32(0x006957C0u);
+    int any_individual = 0;
+    for (int i = 0; i < 5; i++) {
+        uint8_t on = (all_on || (mask & kUnlocks[i].bit) != 0u) ? 1u : 0u;
+        MEM8(kUnlocks[i].va) = on;
+        if (on) {
+            flags |= kUnlocks[i].flag;
+            any_individual = 1;
+        } else {
+            flags &= ~kUnlocks[i].flag;
+        }
+    }
+    if (all_on) {
+        flags |= 0x2u;
+    } else if (!any_individual) {
+        flags &= ~0x2u;
+    } else {
+        flags &= ~0x2u;
+    }
+    MEM32(0x006957C0u) = flags;
+}
+
+static void mc2_cheats_apply_scaled_float(Mc2FloatCheatCache *c, uint32_t obj_va,
+                                          uint32_t obj_min_bytes, uint32_t off,
+                                          int enable, float mult,
+                                          float min_valid, float max_valid) {
+    if (!enable) {
+        if (c->active) {
+            if (guest_heap_range_ok(c->va, obj_min_bytes)) {
+                float cur = MEMF(c->va + off);
+                if (cur == cur && fabsf(cur - c->applied_val) <= 0.05f) {
+                    MEMF(c->va + off) = c->base_val;
+                }
+            }
+            c->active = 0;
+            c->va = 0u;
+        }
+        return;
+    }
+    if (!guest_heap_range_ok(obj_va, obj_min_bytes)) return;
+    float cur = MEMF(obj_va + off);
+    if (cur != cur || cur < min_valid || cur > max_valid) return;
+    if (!c->active || c->va != obj_va || fabsf(cur - c->applied_val) > 0.05f) {
+        c->va = obj_va;
+        c->base_val = cur;
+        c->applied_val = cur;
+        c->active = 1;
+    }
+    float target = c->base_val * mult;
+    if (fabsf(cur - target) > 0.001f) {
+        MEMF(obj_va + off) = target;
+    }
+    c->applied_val = target;
+}
+
+static void mc2_cheats_repair_veh_damage(uint32_t sim, int disable_flag) {
+    if (!guest_heap_range_ok(sim, 0x1E0u)) return;
+    uint32_t dmg = MEM32(sim + 0x1D8u);
+    if (!guest_heap_range_ok(dmg, 0x64u)) return;
+    MEMF(dmg + 0x58u) = 0.0f;
+    MEMF(dmg + 0x5Cu) = 0.0f;
+    if (disable_flag) {
+        if (!g_cheat_autorepair_saved || g_cheat_autorepair_dmg_va != dmg) {
+            g_cheat_autorepair_dmg_va = dmg;
+            g_cheat_autorepair_orig44 = MEM8(dmg + 0x44u);
+            g_cheat_autorepair_saved = 1;
+        }
+        MEM8(dmg + 0x44u) = 0u;
+    }
+}
+
+static void mc2_cheats_restore_autorepair(uint32_t sim) {
+    if (!g_cheat_autorepair_saved) return;
+    if (guest_heap_range_ok(sim, 0x1E0u)) {
+        uint32_t dmg = MEM32(sim + 0x1D8u);
+        if (dmg == g_cheat_autorepair_dmg_va && guest_heap_range_ok(dmg, 0x64u)) {
+            MEM8(dmg + 0x44u) = g_cheat_autorepair_orig44 ? g_cheat_autorepair_orig44 : 1u;
+        }
+    }
+    g_cheat_autorepair_saved = 0;
+    g_cheat_autorepair_dmg_va = 0u;
+}
+
+static void mc2_cheats_apply_builtin_bit(uint32_t bit, uint8_t on) {
+    uint32_t flags = MEM32(0x006957C0u);
+    uint32_t mask = 0u;
+    switch (bit) {
+    case CHEAT_BUILTIN_STARPOWER:
+        MEM8(0x006993D0u) = on;
+        mask = 0x4u;
+        break;
+    case CHEAT_BUILTIN_YERBAMATE:
+        MEM8(0x006993D9u) = on;
+        mask = 0x400u;
+        break;
+    case CHEAT_BUILTIN_OPERATIONDOOM:
+        MEM8(0x006993D8u) = on;
+        mask = 0x10u;
+        break;
+    case CHEAT_BUILTIN_UPUPDOWNDOWN:
+    case CHEAT_BUILTIN_UNLOCK_RACES:
+    case CHEAT_BUILTIN_UNLOCK_CITIES:
+    case CHEAT_BUILTIN_UNLOCK_VEHICLES:
+    case CHEAT_BUILTIN_UNLOCK_CUSTOM:
+    case CHEAT_BUILTIN_UNLOCK_ABILITIES:
+        /* Handled together via mc2_cheats_apply_unlock_bits() */
+        return;
+    case CHEAT_BUILTIN_TUMBLER:
+        mask = 0x1000u;
+        break;
+    case CHEAT_BUILTIN_STARLITE:
+        MEM8(0x006C241Cu) = on;
+        mask = 0x4000u;
+        break;
+    case CHEAT_BUILTIN_HAPPYHOUR:
+        MEM8(0x006C38D4u) = on;
+        mask = 0x8u;
+        break;
+    case CHEAT_BUILTIN_AQUASPARK:
+        MEM8(0x0069939Cu) = on;
+        mask = 0x2000u;
+        break;
+    default:
+        return;
+    }
+    MEM32(0x006957C0u) = on ? (flags | mask) : (flags & ~mask);
+}
+
+static void mc2_cheats_apply_nitro_mult(uint32_t sim, float mult) {
+    if (!guest_heap_range_ok(sim, 0x1E0u)) return;
+    uint32_t nitro = MEM32(sim + 0x1D0u);
+    if (!guest_heap_range_ok(nitro, 0x18u)) return;
+
+    int slot = -1;
+    int free_slot = -1;
+    for (int i = 0; i < 4; i++) {
+        if (g_cheat_nitro_cache[i].va == nitro) { slot = i; break; }
+        if (free_slot < 0 && !g_cheat_nitro_cache[i].active) free_slot = i;
+    }
+    if (mult <= 1.0001f) {
+        if (slot >= 0 && g_cheat_nitro_cache[slot].active) {
+            float cur = MEMF(nitro + 0x14u);
+            if (cur == cur && fabsf(cur - g_cheat_nitro_cache[slot].applied) <= 0.05f) {
+                MEMF(nitro + 0x14u) = g_cheat_nitro_cache[slot].base14;
+            }
+            g_cheat_nitro_cache[slot].active = 0;
+            g_cheat_nitro_cache[slot].va = 0u;
+        }
+        return;
+    }
+
+    float cur = MEMF(nitro + 0x14u);
+    if (cur != cur || cur <= 0.0f || cur > 10000.0f) return;
+    if (slot < 0) {
+        slot = (free_slot >= 0) ? free_slot : 0;
+        g_cheat_nitro_cache[slot].va = nitro;
+        g_cheat_nitro_cache[slot].base14 = cur;
+        g_cheat_nitro_cache[slot].applied = cur;
+        g_cheat_nitro_cache[slot].active = 1;
+    } else if (!g_cheat_nitro_cache[slot].active ||
+               fabsf(cur - g_cheat_nitro_cache[slot].applied) > 0.05f) {
+        /* Car instance re-allocated or modified by game; refresh baseline. */
+        g_cheat_nitro_cache[slot].base14 = cur;
+        g_cheat_nitro_cache[slot].active = 1;
+    }
+    float target = g_cheat_nitro_cache[slot].base14 * mult;
+    if (fabsf(cur - target) > 0.001f) {
+        MEMF(nitro + 0x14u) = target;
+    }
+    g_cheat_nitro_cache[slot].applied = target;
+}
+
+static void mc2_cheats_restore_burnout(uint32_t sim) {
+    if (!g_cheat_burnout_saved) return;
+    if (guest_heap_range_ok(sim, 0x1E0u) && sim == g_cheat_burnout_va) {
+        if (MEMF(sim + 0x198u) == 0.0f) {
+            MEMF(sim + 0x198u) = g_cheat_burnout_base198;
+        }
+    }
+    g_cheat_burnout_saved = 0;
+    g_cheat_burnout_va = 0u;
+}
+
+void mc2_pc_set_cheats_config(uint32_t builtin_mask, uint32_t trainer_mask,
+                              float ai_diff, float game_speed, float nitro_mult,
+                              int traffic_density, int ped_density,
+                              int time_of_day, int weather) {
+    if (ai_diff != ai_diff || ai_diff < 0.0f) {
+        ai_diff = -1.0f;
+    } else {
+        if (ai_diff < 0.1f) ai_diff = 0.1f;
+        if (ai_diff > 1.0f) ai_diff = 1.0f;
+    }
+    if (game_speed != game_speed || game_speed <= 0.0f) {
+        game_speed = 0.0f;
+    } else {
+        if (game_speed < 0.35f) game_speed = 0.35f;
+        if (game_speed > 3.5f) game_speed = 3.5f;
+    }
+    if (nitro_mult != nitro_mult || nitro_mult < 1.0f) {
+        nitro_mult = 1.0f;
+    } else if (nitro_mult > 3.0f) {
+        nitro_mult = 3.0f;
+    }
+    if (traffic_density < 0 || traffic_density > 3) traffic_density = 4;
+    if (ped_density < 0 || ped_density > 3) ped_density = 4;
+    if (time_of_day < 0 || time_of_day > 2) time_of_day = -1;
+    if (weather < 0 || weather > 2) weather = -1;
+
+    cheats_lock();
+    g_cheats_cfg.builtin_mask = builtin_mask & CHEAT_BUILTIN_ALL_MASK;
+    g_cheats_cfg.trainer_mask = trainer_mask & CHEAT_TRAINER_ALL_MASK;
+    g_cheats_cfg.ai_diff = ai_diff;
+    g_cheats_cfg.game_speed = game_speed;
+    g_cheats_cfg.nitro_mult = nitro_mult;
+    g_cheats_cfg.traffic_density = traffic_density;
+    g_cheats_cfg.ped_density = ped_density;
+    g_cheats_cfg.time_of_day = time_of_day;
+    g_cheats_cfg.weather = weather;
+    cheats_unlock();
+    g_crash_builtin_mask = builtin_mask & CHEAT_BUILTIN_ALL_MASK;
+    g_crash_trainer_mask = trainer_mask & CHEAT_TRAINER_ALL_MASK;
+}
+
+void mc2_pc_trigger_cheat_action(int action_id) {
+    if (action_id < 1 || action_id > 7) return;
+    cheats_lock();
+    if (action_id == 3) {
+        g_cheats_cfg.builtin_mask = 0u;
+        g_cheats_cfg.trainer_mask = 0u;
+        g_cheats_cfg.ai_diff = -1.0f;
+        g_cheats_cfg.game_speed = 0.0f;
+        g_cheats_cfg.nitro_mult = 1.0f;
+        g_cheats_cfg.traffic_density = 4;
+        g_cheats_cfg.ped_density = 4;
+        g_cheats_cfg.time_of_day = -1;
+        g_cheats_cfg.weather = -1;
+        g_cheat_pending_actions = (1u << 3);
+        g_crash_builtin_mask = 0u;
+        g_crash_trainer_mask = 0u;
+    } else {
+        g_cheat_pending_actions |= (1u << action_id);
+    }
+    cheats_unlock();
+}
+
+static void mc2_pc_apply_cheats_tick(void) {
+    if (!g_guest_base || g_xbox_mem_offset == 0) return;
+
+    Mc2CheatsConfig cfg;
+    uint32_t actions;
+    cheats_lock();
+    cfg = g_cheats_cfg;
+    actions = g_cheat_pending_actions;
+    g_cheat_pending_actions = 0u;
+    cheats_unlock();
+
+    g_crash_guest_esp = g_esp;
+    g_crash_last_icall = g_icall_trace[(g_icall_trace_idx - 1u) & (ICALL_TRACE_SIZE - 1u)];
+
+    int need_chain = (cfg.trainer_mask != 0u) || (g_cheat_prev_trainer != 0u) ||
+                     (cfg.nitro_mult > 1.0001f) || (actions != 0u) ||
+                     g_cheat_burnout_saved || g_cheat_autorepair_saved ||
+                     g_cheat_grip_sim15c.active || g_cheat_grip_ai1c.active ||
+                     g_cheat_grip_ai20.active || g_cheat_accel_sim158.active ||
+                     g_cheat_accel_eng18.active;
+    if (!need_chain) {
+        for (int i = 0; i < 4; i++) {
+            if (g_cheat_nitro_cache[i].active) { need_chain = 1; break; }
+        }
+    }
+
+    uint32_t idx = 0u, rs = 0u, sim = 0u, inert = 0u;
+    if (need_chain) {
+        mc2_cheats_get_player_chain(&idx, &rs, &sim, &inert);
+    }
+
+    if (actions & (1u << 3)) {
+        MEM8(0x006993D0u) = 0u;
+        MEM8(0x006993D9u) = 0u;
+        MEM8(0x006993D8u) = 0u;
+        for (uint32_t va = 0x006C2C66u; va <= 0x006C2C6Au; va++) MEM8(va) = 0u;
+        MEM8(0x006C241Cu) = 0u;
+        MEM8(0x006C38D4u) = 0u;
+        MEM8(0x0069939Cu) = 0u;
+        MEM32(0x006957C0u) &= ~CHEAT_MASK_ALL_BUILTIN_BITS;
+        MEMF(0x006630C8u) = -1.0f;
+        MEMF(0x00692E94u) = 0.0f;
+        MEM32(0x006C32D4u) = 4u;
+        MEM32(0x006C32D8u) = 4u;
+        MEM32(0x006C32CCu) = 0xFFFFFFFFu;
+        MEM32(0x006C32D0u) = 0xFFFFFFFFu;
+        g_cheats_zero_burnout = 0;
+        mc2_cheats_restore_burnout(sim);
+        mc2_cheats_restore_autorepair(sim);
+        mc2_cheats_apply_scaled_float(&g_cheat_grip_sim15c, 0u, 0x1E0u, 0x15Cu, 0, 1.0f, 0.01f, 50.0f);
+        mc2_cheats_apply_scaled_float(&g_cheat_grip_ai1c, 0u, 0x24u, 0x1Cu, 0, 1.0f, 0.01f, 50.0f);
+        mc2_cheats_apply_scaled_float(&g_cheat_grip_ai20, 0u, 0x24u, 0x20u, 0, 1.0f, 0.01f, 50.0f);
+        mc2_cheats_apply_scaled_float(&g_cheat_accel_sim158, 0u, 0x1E0u, 0x158u, 0, 1.0f, 0.01f, 50.0f);
+        mc2_cheats_apply_scaled_float(&g_cheat_accel_eng18, 0u, 0x20u, 0x18u, 0, 1.0f, 0.1f, 10.0f);
+        mc2_cheats_apply_nitro_mult(sim, 1.0f);
+        memset(g_cheat_nitro_cache, 0, sizeof(g_cheat_nitro_cache));
+        g_cheat_timer_latched = 0;
+        g_cheat_prev_builtin = 0u;
+        g_cheat_prev_trainer = 0u;
+        g_cheat_prev_ai_diff_on = 0;
+        g_cheat_prev_ai_diff = -1.0f;
+        g_cheat_prev_speed_on = 0;
+        g_cheat_prev_speed = 0.0f;
+        g_cheat_prev_traffic_on = 0;
+        g_cheat_prev_traffic = 4;
+        g_cheat_prev_ped_on = 0;
+        g_cheat_prev_ped = 4;
+        g_cheat_prev_tod_on = 0;
+        g_cheat_prev_tod = -1;
+        g_cheat_prev_weather_on = 0;
+        g_cheat_prev_weather = -1;
+        pc_event_log("[CHEAT] action=3 reset all to stock");
+        g_session_flush_req = 1;
+    }
+
+    uint32_t changed_builtin = cfg.builtin_mask ^ g_cheat_prev_builtin;
+    if (changed_builtin != 0u) {
+        int unlock_dirty = 0;
+        for (int b = 0; b < 13; b++) {
+            uint32_t bit = 1u << b;
+            if (!(changed_builtin & bit)) continue;
+            if (b == 3 || b >= 8) {
+                unlock_dirty = 1;
+            } else {
+                mc2_cheats_apply_builtin_bit(bit, (cfg.builtin_mask & bit) ? 1u : 0u);
+            }
+        }
+        if (unlock_dirty) {
+            mc2_cheats_apply_unlock_bits(cfg.builtin_mask);
+        }
+        pc_event_logf("[CHEAT] builtin 0x%X -> 0x%X (flags=0x%X)",
+                      g_cheat_prev_builtin, cfg.builtin_mask, MEM32(0x006957C0u));
+        g_cheat_prev_builtin = cfg.builtin_mask;
+    }
+
+    if (cfg.ai_diff >= 0.0f) {
+        if (!g_cheat_prev_ai_diff_on || fabsf(cfg.ai_diff - g_cheat_prev_ai_diff) > 0.0001f) {
+            MEMF(0x006630C8u) = cfg.ai_diff;
+            g_cheat_prev_ai_diff_on = 1;
+            g_cheat_prev_ai_diff = cfg.ai_diff;
+        }
+    } else if (g_cheat_prev_ai_diff_on) {
+        MEMF(0x006630C8u) = -1.0f;
+        g_cheat_prev_ai_diff_on = 0;
+        g_cheat_prev_ai_diff = -1.0f;
+    }
+
+    if (cfg.game_speed > 0.0f) {
+        if (!g_cheat_prev_speed_on || fabsf(cfg.game_speed - g_cheat_prev_speed) > 0.0001f) {
+            MEMF(0x00692E94u) = cfg.game_speed;
+            g_cheat_prev_speed_on = 1;
+            g_cheat_prev_speed = cfg.game_speed;
+        }
+    } else if (g_cheat_prev_speed_on) {
+        MEMF(0x00692E94u) = 0.0f;
+        g_cheat_prev_speed_on = 0;
+        g_cheat_prev_speed = 0.0f;
+    }
+
+    if (cfg.traffic_density >= 0 && cfg.traffic_density <= 3) {
+        if (!g_cheat_prev_traffic_on || cfg.traffic_density != g_cheat_prev_traffic) {
+            MEM32(0x006C32D4u) = (uint32_t)cfg.traffic_density;
+            g_cheat_prev_traffic_on = 1;
+            g_cheat_prev_traffic = cfg.traffic_density;
+        }
+    } else if (g_cheat_prev_traffic_on) {
+        MEM32(0x006C32D4u) = 4u;
+        g_cheat_prev_traffic_on = 0;
+        g_cheat_prev_traffic = 4;
+    }
+
+    if (cfg.ped_density >= 0 && cfg.ped_density <= 3) {
+        if (!g_cheat_prev_ped_on || cfg.ped_density != g_cheat_prev_ped) {
+            MEM32(0x006C32D8u) = (uint32_t)cfg.ped_density;
+            g_cheat_prev_ped_on = 1;
+            g_cheat_prev_ped = cfg.ped_density;
+        }
+    } else if (g_cheat_prev_ped_on) {
+        MEM32(0x006C32D8u) = 4u;
+        g_cheat_prev_ped_on = 0;
+        g_cheat_prev_ped = 4;
+    }
+
+    if (cfg.time_of_day >= 0 && cfg.time_of_day <= 2) {
+        if (!g_cheat_prev_tod_on || cfg.time_of_day != g_cheat_prev_tod) {
+            MEM32(0x006C32CCu) = (uint32_t)cfg.time_of_day;
+            g_cheat_prev_tod_on = 1;
+            g_cheat_prev_tod = cfg.time_of_day;
+        }
+    } else if (g_cheat_prev_tod_on) {
+        MEM32(0x006C32CCu) = 0xFFFFFFFFu;
+        g_cheat_prev_tod_on = 0;
+        g_cheat_prev_tod = -1;
+    }
+
+    if (cfg.weather >= 0 && cfg.weather <= 2) {
+        if (!g_cheat_prev_weather_on || cfg.weather != g_cheat_prev_weather) {
+            MEM32(0x006C32D0u) = (uint32_t)cfg.weather;
+            g_cheat_prev_weather_on = 1;
+            g_cheat_prev_weather = cfg.weather;
+        }
+    } else if (g_cheat_prev_weather_on) {
+        MEM32(0x006C32D0u) = 0xFFFFFFFFu;
+        g_cheat_prev_weather_on = 0;
+        g_cheat_prev_weather = -1;
+    }
+
+    if (cfg.trainer_mask & CHEAT_TRAINER_NOS_REFILL) {
+        mc2_cheats_refill_nos_and_slip(sim);
+    }
+
+    if (cfg.trainer_mask & CHEAT_TRAINER_ZERO_BURNOUT) {
+        g_cheats_zero_burnout = 1;
+        if (guest_heap_range_ok(sim, 0x1E0u)) {
+            if (!g_cheat_burnout_saved || g_cheat_burnout_va != sim) {
+                float cur = MEMF(sim + 0x198u);
+                if (cur == cur && cur > 0.0f) {
+                    g_cheat_burnout_va = sim;
+                    g_cheat_burnout_base198 = cur;
+                    g_cheat_burnout_saved = 1;
+                }
+            }
+            MEMF(sim + 0x198u) = 0.0f;
+        }
+    } else if (g_cheat_prev_trainer & CHEAT_TRAINER_ZERO_BURNOUT) {
+        g_cheats_zero_burnout = 0;
+        mc2_cheats_restore_burnout(sim);
+    }
+
+    if (cfg.trainer_mask & CHEAT_TRAINER_NO_ARREST) {
+        if (rs != 0u) {
+            MEM8(rs + idx * 0x8Cu + 0x8Du) = 0u;
+        }
+        MEM32(0x00698688u) = 0u;
+    }
+
+    if (cfg.trainer_mask & CHEAT_TRAINER_FREEZE_TIMER) {
+        if (rs != 0u) {
+            uint32_t timer_va = rs + idx * 0x8Cu + 0x90u;
+            if (!g_cheat_timer_latched || g_cheat_timer_rs != rs || g_cheat_timer_idx != idx) {
+                g_cheat_timer_val = MEMF(timer_va);
+                g_cheat_timer_rs = rs;
+                g_cheat_timer_idx = idx;
+                g_cheat_timer_latched = 1;
+            } else {
+                MEMF(timer_va) = g_cheat_timer_val;
+            }
+        } else {
+            g_cheat_timer_latched = 0;
+        }
+    } else {
+        g_cheat_timer_latched = 0;
+    }
+
+    if (cfg.trainer_mask & CHEAT_TRAINER_FREEZE_AI) {
+        uint32_t ai_mgr = MEM32(0x00698624u);
+        if (guest_heap_range_ok(ai_mgr, 0x0Cu)) {
+            uint32_t count = MEM32(ai_mgr + 0x00u);
+            if (count > 16u) count = 16u;
+            uint32_t arr = MEM32(ai_mgr + 0x08u);
+            if (count > 0u && guest_heap_range_ok(arr, count * 0x42Cu)) {
+                for (uint32_t i = 0u; i < count; i++) {
+                    uint32_t entry = arr + i * 0x42Cu;
+                    uint32_t opp_car = MEM32(entry + 0x1Cu);
+                    if (!guest_heap_range_ok(opp_car, 0x4Cu)) continue;
+                    uint32_t opp_sim = MEM32(opp_car + 0x48u);
+                    if (!guest_heap_range_ok(opp_sim, 0x80u)) continue;
+                    MEMF(opp_sim + 0x74u) = 0.0f;
+                    MEMF(opp_sim + 0x78u) = 1.0f;
+                    MEMF(opp_sim + 0x7Cu) = 1.0f;
+                }
+            }
+        }
+    }
+
+    if (cfg.trainer_mask & CHEAT_TRAINER_AUTOREPAIR) {
+        mc2_cheats_repair_veh_damage(sim, 1);
+    } else if (g_cheat_prev_trainer & CHEAT_TRAINER_AUTOREPAIR) {
+        mc2_cheats_restore_autorepair(sim);
+    }
+
+    {
+        int grip_on = (cfg.trainer_mask & CHEAT_TRAINER_SUPERGRIP) != 0u;
+        uint32_t ai_info = guest_heap_range_ok(sim, 0x1E0u) ? MEM32(sim + 0x1CCu) : 0u;
+        mc2_cheats_apply_scaled_float(&g_cheat_grip_sim15c, sim, 0x1E0u, 0x15Cu,
+                                      grip_on, 2.5f, 0.01f, 50.0f);
+        mc2_cheats_apply_scaled_float(&g_cheat_grip_ai1c, ai_info, 0x24u, 0x1Cu,
+                                      grip_on, 2.0f, 0.01f, 50.0f);
+        mc2_cheats_apply_scaled_float(&g_cheat_grip_ai20, ai_info, 0x24u, 0x20u,
+                                      grip_on, 2.0f, 0.01f, 50.0f);
+    }
+
+    {
+        int accel_on = (cfg.trainer_mask & CHEAT_TRAINER_SUPERACCEL) != 0u;
+        uint32_t eng = guest_heap_range_ok(sim, 0x1E0u) ? MEM32(sim + 0x14u) : 0u;
+        mc2_cheats_apply_scaled_float(&g_cheat_accel_sim158, sim, 0x1E0u, 0x158u,
+                                      accel_on, 2.0f, 0.01f, 50.0f);
+        mc2_cheats_apply_scaled_float(&g_cheat_accel_eng18, eng, 0x20u, 0x18u,
+                                      accel_on, 1.5f, 0.1f, 10.0f);
+    }
+
+    if (cfg.trainer_mask != g_cheat_prev_trainer) {
+        pc_event_logf("[CHEAT] trainer 0x%X -> 0x%X (mode=%u sim=0x%X)",
+                      g_cheat_prev_trainer, cfg.trainer_mask,
+                      rs ? MEM32(rs + 0x08u) : 0xFFFFFFFFu, sim);
+    }
+    g_cheat_prev_trainer = cfg.trainer_mask;
+
+    if (sim != 0u) {
+        mc2_cheats_apply_nitro_mult(sim, cfg.nitro_mult);
+    }
+
+    if ((actions & (1u << 1)) && !(actions & (1u << 3))) {
+        /* Verified phInertialCS offsets: +0x80 is linear velocity Y (m/s),
+         * while +0x98 is force accumulator Y (sub_004D1710 / sub_0058FAD3). */
+        if (guest_heap_range_ok(inert, 0x88u)) {
+            float vy = MEMF(inert + 0x80u);
+            if (vy == vy && vy < 8.0f) {
+                float next_vy = (vy < 0.0f) ? 8.0f : (vy + 8.0f);
+                if (next_vy > 10.0f) next_vy = 10.0f;
+                MEMF(inert + 0x80u) = next_vy;
+                pc_event_logf("[CHEAT] action=1 hop vy %.2f -> %.2f", vy, next_vy);
+            }
+        }
+    }
+    if ((actions & (1u << 2)) && !(actions & (1u << 3))) {
+        mc2_cheats_refill_nos_and_slip(sim);
+        pc_event_logf("[CHEAT] action=2 refill nos+slip sim=0x%X", sim);
+    }
+    if ((actions & (1u << 4)) && !(actions & (1u << 3))) {
+        mc2_cheats_repair_veh_damage(sim, 0);
+        pc_event_logf("[CHEAT] action=4 instant repair sim=0x%X", sim);
+    }
+    if ((actions & (1u << 5)) && !(actions & (1u << 3))) {
+        if (guest_heap_range_ok(sim, 0x70u) && guest_heap_range_ok(inert, 0x88u)) {
+            uint32_t col = MEM32(sim + 0x6Cu);
+            uint32_t mtx = guest_heap_range_ok(col, 0x08u) ? MEM32(col + 0x04u) : 0u;
+            if (guest_heap_range_ok(mtx, 0x34u)) {
+                float fx = -MEMF(mtx + 0x28u);
+                float fy = -MEMF(mtx + 0x2Cu);
+                float fz = -MEMF(mtx + 0x30u);
+                float flen = sqrtf(fx * fx + fy * fy + fz * fz);
+                if (flen > 0.01f && flen < 10.0f) {
+                    fx /= flen; fy /= flen; fz /= flen;
+                    float vx = MEMF(inert + 0x7Cu) + fx * 25.0f;
+                    float vy = MEMF(inert + 0x80u) + fy * 25.0f;
+                    float vz = MEMF(inert + 0x84u) + fz * 25.0f;
+                    float spd = sqrtf(vx * vx + vy * vy + vz * vz);
+                    if (spd > 100.0f) {
+                        float k = 100.0f / spd;
+                        vx *= k; vy *= k; vz *= k;
+                        spd = 100.0f;
+                    }
+                    MEMF(inert + 0x7Cu) = vx;
+                    MEMF(inert + 0x80u) = vy;
+                    MEMF(inert + 0x84u) = vz;
+                    pc_event_logf("[CHEAT] action=5 forward boost spd=%.1f m/s", spd);
+                }
+            }
+        }
+    }
+    if ((actions & (1u << 6)) && !(actions & (1u << 3))) {
+        if (guest_heap_range_ok(inert, 0xD4u)) {
+            MEMF(inert + 0x7Cu) = 0.0f;
+            MEMF(inert + 0x80u) = 0.0f;
+            MEMF(inert + 0x84u) = 0.0f;
+            MEMF(inert + 0xC8u) = 0.0f;
+            MEMF(inert + 0xCCu) = 0.0f;
+            MEMF(inert + 0xD0u) = 0.0f;
+            pc_event_log("[CHEAT] action=6 instant stop");
+        }
+    }
+    if ((actions & (1u << 7)) && !(actions & (1u << 3))) {
+        /* Guard out Free Roam (mode == 12, sub_0048B5B0 recomp_0010.c:14154).
+         * Safer than calling sub_0048B730 directly from Present() (which nests
+         * game UI vtable calls + esp frame state inside D3D9 Present): set
+         * entry fields so MC2's own race update completes the finish cleanly. */
+        if (rs != 0u && MEM32(rs + 0x08u) != 12u) {
+            uint32_t entry = rs + idx * 0x8Cu + 0x88u;
+            if (guest_heap_range_ok(entry, 0x50u)) {
+                MEM8(entry + 0x49u) = 1u;   /* m_wonrace */
+                MEM32(entry + 0x14u) = 1u;  /* lapsLeft = 1 */
+                MEMF(entry + 0x08u) = 0.01f;/* timer > 0 so sub_0048B5B0 won't fail */
+                pc_event_logf("[CHEAT] action=7 instant win armed idx=%u mode=%u rs=0x%X",
+                              idx, MEM32(rs + 0x08u), rs);
+            }
+        } else {
+            pc_event_logf("[CHEAT] action=7 skipped (free roam or no race, rs=0x%X mode=%u)",
+                          rs, rs ? MEM32(rs + 0x08u) : 0xFFFFFFFFu);
+        }
+    }
 }
 
 #if defined(_WIN32)
@@ -1456,7 +2574,7 @@ static void find_add_entry(HostFindHandle *h, const char *name,
         if (strcasecmp(h->names[i], name) == 0) return;
     }
     strncpy(h->names[h->list_count], name, 259);
-    h->names[h->list_count][259] = '\\0';
+    h->names[h->list_count][259] = '\0';
     h->attrs[h->list_count] = attr;
     h->sizes[h->list_count] = size;
     h->list_count++;
@@ -1561,6 +2679,8 @@ static uint32_t g_obj_dmstate8 = 0;
  * +0x18: height
  * +0x1C: format
  */
+static uint32_t g_next_buf_serial = 1;
+
 static uint32_t create_com_resource(uint32_t vtbl_va, uint32_t type, uint32_t byte_size,
                                     uint32_t width, uint32_t height, uint32_t format) {
     uint32_t obj_va = pc_guest_alloc(64, 1);
@@ -1574,6 +2694,11 @@ static uint32_t create_com_resource(uint32_t vtbl_va, uint32_t type, uint32_t by
     guest_write32(obj_va + 0x14, width);
     guest_write32(obj_va + 0x18, height);
     guest_write32(obj_va + 0x1C, format);
+    if (type == 1u || type == 2u) {
+        uint32_t ser = g_next_buf_serial++;
+        if (ser == 0u) ser = g_next_buf_serial++;
+        guest_write32(obj_va + 0x24, ser); /* version de contenido VB/IB */
+    }
     return obj_va;
 }
 
@@ -2014,9 +3139,9 @@ static void mc2_frame_swap_unlock(void) {
 }
 #endif
 
-#define MC2_MAX_VERTS   524288u
-#define MC2_MAX_INDICES 524288u
-#define MC2_MAX_BATCHES 8192u
+#define MC2_MAX_VERTS   262144u
+#define MC2_MAX_INDICES 393216u
+#define MC2_MAX_BATCHES 4096u
 #define MC2_MAX_HOST_TEX 16384u
 
 typedef struct {
@@ -2030,7 +3155,12 @@ typedef struct {
     uint32_t gl_tex_version;
     uint32_t last_used_frame;
     uint8_t  ever_rendered;
+    uint8_t  bleed_done;
+    uint8_t  alpha_bleed;   /* 1 si la textura tiene pixeles con alpha 0 y otros opacos */
+    uint8_t  readonly_lock; /* 1 si el ultimo LockRect uso D3DLOCK_READONLY */
     uint8_t *rgba;
+    uint8_t *src_copy;
+    uint32_t src_copy_bytes;
 } Mc2HostTex;
 
 static Mc2HostTex g_host_tex[MC2_MAX_HOST_TEX];
@@ -2039,6 +3169,19 @@ static uint32_t g_host_tex_free[MC2_MAX_HOST_TEX];
 static uint32_t g_host_tex_free_n = 0;
 static uint32_t g_next_tex_serial = 1;
 static uint32_t g_mip_scratch_va = 0;
+static volatile int g_hw_vtx_enabled = 1;
+static volatile uint32_t g_gl_consumed_frame_id = 0;
+static uint32_t g_hw_dbg[8];
+
+void mc2_pc_set_hw_vtx_transform(int enabled) {
+    g_hw_vtx_enabled = enabled ? 1 : 0;
+}
+
+void mc2_pc_mark_gl_frame_consumed(uint32_t frame_id) {
+    if (frame_id > g_gl_consumed_frame_id) {
+        g_gl_consumed_frame_id = frame_id;
+    }
+}
 
 #define MC2_DEFERRED_FREE_CAP 8192u
 typedef struct {
@@ -2050,6 +3193,27 @@ typedef struct {
 static Mc2DeferredFree g_deferred_frees[MC2_DEFERRED_FREE_CAP];
 static uint32_t g_deferred_free_n = 0;
 
+#define MC2_DEFERRED_RGBA_CAP 2048u
+typedef struct {
+    uint8_t *ptr;
+    uint32_t retire_frame;
+} Mc2DeferredRgba;
+static Mc2DeferredRgba g_deferred_rgba[MC2_DEFERRED_RGBA_CAP];
+static uint32_t g_deferred_rgba_n = 0;
+
+static void defer_free_host_rgba(uint8_t *ptr) {
+    if (!ptr) return;
+    if (g_deferred_rgba_n < MC2_DEFERRED_RGBA_CAP) {
+        g_deferred_rgba[g_deferred_rgba_n].ptr = ptr;
+        g_deferred_rgba[g_deferred_rgba_n].retire_frame = g_frame_count + 3u;
+        g_deferred_rgba_n++;
+    } else {
+        mc2_frame_swap_lock();
+        free(ptr);
+        mc2_frame_swap_unlock();
+    }
+}
+
 static void destroy_com_storage(uint32_t obj_va, uint32_t data_va, uint32_t slot) {
     if (slot > 0 && slot <= MC2_MAX_HOST_TEX) {
         Mc2HostTex *ht = &g_host_tex[slot - 1u];
@@ -2057,6 +3221,11 @@ static void destroy_com_storage(uint32_t obj_va, uint32_t data_va, uint32_t slot
             if (ht->rgba) {
                 free(ht->rgba);
                 ht->rgba = NULL;
+            }
+            if (ht->src_copy) {
+                free(ht->src_copy);
+                ht->src_copy = NULL;
+                ht->src_copy_bytes = 0;
             }
             memset(ht, 0, sizeof(*ht));
             if (g_host_tex_free_n < MC2_MAX_HOST_TEX) {
@@ -2074,9 +3243,12 @@ static void destroy_com_storage(uint32_t obj_va, uint32_t data_va, uint32_t slot
 
 static void flush_deferred_com_frees(void) {
     uint32_t cur_frame = g_frame_count;
+    uint32_t gl_done = g_gl_consumed_frame_id;
     uint32_t write_i = 0;
     for (uint32_t i = 0; i < g_deferred_free_n; i++) {
-        if (cur_frame >= g_deferred_frees[i].retire_frame) {
+        uint32_t rf = g_deferred_frees[i].retire_frame;
+        uint32_t gl_need = (rf > 0u) ? (rf - 1u) : 0u;
+        if (cur_frame >= rf && (gl_done == 0u || gl_done >= gl_need || cur_frame >= rf + 60u)) {
             destroy_com_storage(g_deferred_frees[i].obj_va,
                                 g_deferred_frees[i].data_va,
                                 g_deferred_frees[i].tex_slot);
@@ -2085,11 +3257,48 @@ static void flush_deferred_com_frees(void) {
         }
     }
     g_deferred_free_n = write_i;
+
+    uint32_t rgba_w = 0;
+    for (uint32_t i = 0; i < g_deferred_rgba_n; i++) {
+        uint32_t rf = g_deferred_rgba[i].retire_frame;
+        uint32_t gl_need = (rf > 0u) ? (rf - 1u) : 0u;
+        if (cur_frame >= rf && (gl_done == 0u || gl_done >= gl_need || cur_frame >= rf + 60u)) {
+            free(g_deferred_rgba[i].ptr);
+        } else {
+            g_deferred_rgba[rgba_w++] = g_deferred_rgba[i];
+        }
+    }
+    g_deferred_rgba_n = rgba_w;
+
+    /* Liberar copias RGBA8 en CPU de texturas inactivas (>10 s sin usarse) para evitar
+       acumulacion de RAM al cambiar de menu/ciudad; se re-decodifican si vuelven a usarse. */
+    if ((cur_frame % 120u) == 0u && cur_frame > 600u) {
+        for (uint32_t i = 0; i < g_host_tex_count; i++) {
+            Mc2HostTex *ht = &g_host_tex[i];
+            if (ht->rgba && ht->obj_va && cur_frame > ht->last_used_frame + 600u) {
+                free(ht->rgba);
+                ht->rgba = NULL;
+                if (ht->src_copy) {
+                    free(ht->src_copy);
+                    ht->src_copy = NULL;
+                    ht->src_copy_bytes = 0;
+                }
+                ht->decoded_dirty_ver = 0xFFFFFFFFu;
+                ht->width = 0;
+                ht->height = 0;
+            }
+        }
+    }
 }
 
 static uint32_t com_addref(uint32_t obj_va) {
     if (!obj_va || obj_va < GUEST_HEAP_START + 16u || obj_va >= GUEST_HEAP_END) return 1;
-    if (obj_va == g_obj_backbuffer || obj_va == g_obj_depthstencil) return 1;
+    if (obj_va == g_obj_backbuffer || obj_va == g_obj_depthstencil ||
+        obj_va == g_obj_d3d9 || obj_va == g_obj_d3ddev9 || obj_va == g_obj_dinput8 ||
+        obj_va == g_obj_dmloader8 || obj_va == g_obj_dmperf8 ||
+        obj_va == g_obj_dmseg8 || obj_va == g_obj_dmpath8 || obj_va == g_obj_dmstate8) {
+        return 1;
+    }
     uint32_t ref = guest_read32(obj_va + 0x04) + 1u;
     guest_write32(obj_va + 0x04, ref);
     return ref;
@@ -2097,7 +3306,12 @@ static uint32_t com_addref(uint32_t obj_va) {
 
 static uint32_t com_release(uint32_t obj_va) {
     if (!obj_va || obj_va < GUEST_HEAP_START + 16u || obj_va >= GUEST_HEAP_END) return 0;
-    if (obj_va == g_obj_backbuffer || obj_va == g_obj_depthstencil) return 1;
+    if (obj_va == g_obj_backbuffer || obj_va == g_obj_depthstencil ||
+        obj_va == g_obj_d3d9 || obj_va == g_obj_d3ddev9 || obj_va == g_obj_dinput8 ||
+        obj_va == g_obj_dmloader8 || obj_va == g_obj_dmperf8 ||
+        obj_va == g_obj_dmseg8 || obj_va == g_obj_dmpath8 || obj_va == g_obj_dmstate8) {
+        return 1;
+    }
     uint32_t ref = guest_read32(obj_va + 0x04);
     if (ref > 1u) {
         ref--;
@@ -2108,6 +3322,12 @@ static uint32_t com_release(uint32_t obj_va) {
     guest_write32(obj_va + 0x04, 0);
 
     uint32_t obj_type = guest_read32(obj_va + 0x08);
+    if (obj_type == 5u || obj_type == 7u) {
+        /* StateBlocks / Shaders / VertexDecls / DirectMusic segments: liberar almacenamiento. */
+        uint32_t data_va = guest_read32(obj_va + 0x0C);
+        destroy_com_storage(obj_va, data_va, 0);
+        return 0;
+    }
     if (obj_type < 1u || obj_type > 4u) return 1;
     uint32_t is_shared = guest_read32(obj_va + 0x38);
     uint32_t parent_va = guest_read32(obj_va + 0x2C);
@@ -2122,8 +3342,18 @@ static uint32_t com_release(uint32_t obj_va) {
     }
 
     if (obj_type == 1u || obj_type == 2u) {
-        /* VB/IB bytes are copied into Mc2RenderFrame on draw, so freeing immediately is safe */
+        /* Si el VB/IB fue usado por Hardware Vertex Transform en GPU en los ultimos
+           frames, diferir su liberacion para que el hilo GL termine de leerlo. */
+        uint32_t last_gpu = guest_read32(obj_va + 0x2C);
+        if (last_gpu != 0u && g_frame_count + 1u < last_gpu + 2u && g_deferred_free_n < MC2_DEFERRED_FREE_CAP) {
+            g_deferred_frees[g_deferred_free_n++] = (Mc2DeferredFree){
+                obj_va, data_va, 0, last_gpu + 2u
+            };
+            return 0;
+        }
+        mc2_frame_swap_lock();
         destroy_com_storage(obj_va, data_va, 0);
+        mc2_frame_swap_unlock();
         return 0;
     }
 
@@ -2138,10 +3368,10 @@ static uint32_t com_release(uint32_t obj_va) {
     }
 
     if (!needs_defer || g_deferred_free_n >= MC2_DEFERRED_FREE_CAP) {
-        if (!needs_defer) {
-            destroy_com_storage(obj_va, data_va, slot);
-            return 0;
-        }
+        mc2_frame_swap_lock();
+        destroy_com_storage(obj_va, data_va, slot);
+        mc2_frame_swap_unlock();
+        return 0;
     }
     if (g_deferred_free_n < MC2_DEFERRED_FREE_CAP) {
         g_deferred_frees[g_deferred_free_n++] = (Mc2DeferredFree){
@@ -2160,6 +3390,8 @@ static uint32_t g_cur_tex_palette = 0;
 static float g_mat_world[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
 static float g_mat_view[16]  = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
 static float g_mat_proj[16]  = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+static int   g_wvp_dirty = 1;
+static float g_cached_wvp_r0[4], g_cached_wvp_r1[4], g_cached_wvp_r2[4], g_cached_wvp_r3[4];
 static float g_mat_tex[8][16];
 static uint32_t g_render_state[256];
 static uint32_t g_tss[8][33];
@@ -2328,9 +3560,20 @@ static void init_render_buffers_if_needed(void) {
     if (g_render_buffers_initialized) return;
     init_d3d_default_states();
     for (int i = 0; i < 2; i++) {
-        g_render_frames[i].verts = (Mc2Vertex *)calloc(MC2_MAX_VERTS, sizeof(Mc2Vertex));
-        g_render_frames[i].indices = (uint32_t *)calloc(MC2_MAX_INDICES, sizeof(uint32_t));
-        g_render_frames[i].batches = (Mc2DrawBatch *)calloc(MC2_MAX_BATCHES, sizeof(Mc2DrawBatch));
+        /* malloc evita tocar todas las paginas fisicas de golpe en el arranque
+           (el kernel solo pagina lo que realmente se escribe en cada frame). */
+        g_render_frames[i].verts = (Mc2Vertex *)malloc((size_t)MC2_MAX_VERTS * sizeof(Mc2Vertex));
+        g_render_frames[i].indices = (uint32_t *)malloc((size_t)MC2_MAX_INDICES * sizeof(uint32_t));
+        g_render_frames[i].batches = (Mc2DrawBatch *)malloc((size_t)MC2_MAX_BATCHES * sizeof(Mc2DrawBatch));
+        if (!g_render_frames[i].verts || !g_render_frames[i].indices || !g_render_frames[i].batches) {
+            PC_LOGE("Out of memory allocating render frame buffers");
+            for (int j = 0; j <= i; j++) {
+                free(g_render_frames[j].verts);   g_render_frames[j].verts = NULL;
+                free(g_render_frames[j].indices); g_render_frames[j].indices = NULL;
+                free(g_render_frames[j].batches); g_render_frames[j].batches = NULL;
+            }
+            return;
+        }
         g_render_frames[i].vert_count = 0;
         g_render_frames[i].idx_count = 0;
         g_render_frames[i].batch_count = 0;
@@ -2385,7 +3628,97 @@ static void decode_dxt_color_block(const uint8_t *block, uint8_t colors[4][4], i
     }
 }
 
-static void bleed_transparent_rgb(uint8_t *rgba, uint32_t w, uint32_t h) {
+#if defined(__aarch64__)
+#include <arm_neon.h>
+
+/* --- Decodificacion DXT acelerada con NEON (aarch64) ---------------------
+   El camino escalar original se conserva intacto para los bloques de borde
+   (texturas cuyo tamano no es multiplo de 4). El camino rapido exige que el
+   bloque 4x4 quede integro dentro de la textura y produce exactamente el mismo
+   resultado que el escalar: mismas tablas de color, mismo orden de pixeles. */
+
+static int dxt_neon_ready(void) {
+    static int s_logged = 0;
+    if (!s_logged) {
+        s_logged = 1;
+        PC_LOGI("[D3D9] decodificacion DXT por NEON activa (aarch64)");
+    }
+    return 1;
+}
+
+static void dxt_store_block_neon(const uint8_t *blk, const uint8_t *cblk,
+                                 const uint8_t colors[4][4], uint32_t lut,
+                                 const uint8_t a_pal[8], uint64_t a_bits,
+                                 int is_dxt1, int is_dxt3,
+                                 uint8_t *dst, uint32_t w, uint32_t bx, uint32_t by) {
+    /* Tablas de seleccion: byte = tabla[ci]. Solo 4 colores; el resto a cero. */
+    uint8_t tR[16], tG[16], tB[16], tA[16];
+    memset(tR, 0, sizeof(tR));
+    memset(tG, 0, sizeof(tG));
+    memset(tB, 0, sizeof(tB));
+    memset(tA, 0, sizeof(tA));
+    tR[0] = colors[0][0]; tR[1] = colors[1][0]; tR[2] = colors[2][0]; tR[3] = colors[3][0];
+    tG[0] = colors[0][1]; tG[1] = colors[1][1]; tG[2] = colors[2][1]; tG[3] = colors[3][1];
+    tB[0] = colors[0][2]; tB[1] = colors[1][2]; tB[2] = colors[2][2]; tB[3] = colors[3][2];
+    tA[0] = colors[0][3]; tA[1] = colors[1][3]; tA[2] = colors[2][3]; tA[3] = colors[3][3];
+    uint8x16_t tabR = vld1q_u8(tR);
+    uint8x16_t tabG = vld1q_u8(tG);
+    uint8x16_t tabB = vld1q_u8(tB);
+    uint8x16_t tabA = vld1q_u8(tA);
+
+    /* Indices de color 2 bits: ci(py,px) = (rows[py] >> (2*px)) & 3. */
+    uint8_t rows[4] = { cblk[4], cblk[5], cblk[6], cblk[7] };
+    uint8x16_t rowBytes = { rows[0], rows[0], rows[0], rows[0],
+                            rows[1], rows[1], rows[1], rows[1],
+                            rows[2], rows[2], rows[2], rows[2],
+                            rows[3], rows[3], rows[3], rows[3] };
+    int8x16_t shifts = { 0, -2, -4, -6, 0, -2, -4, -6, 0, -2, -4, -6, 0, -2, -4, -6 };
+    uint8x16_t ci = vandq_u8(vshlq_u8(rowBytes, shifts), vdupq_n_u8(3));
+
+    uint8x16_t R = vqtbl1q_u8(tabR, ci);
+    uint8x16_t G = vqtbl1q_u8(tabG, ci);
+    uint8x16_t B = vqtbl1q_u8(tabB, ci);
+
+    uint8x16_t A;
+    if (is_dxt1) {
+        /* El alfa viene en la propia tabla de colores (color 3 = transparente
+           cuando c0 <= c1). */
+        A = vqtbl1q_u8(tabA, ci);
+    } else if (is_dxt3) {
+        /* 16 nibbles de 4 bits -> *17. pidx = py*4+px, byte pidx>>1. */
+        uint8x8_t a8 = vld1_u8(blk);                     /* 8 bytes, 16 nibbles */
+        uint8x8_t lo = vand_u8(a8, vdup_n_u8(0x0F));
+        uint8x8_t hi = vshr_n_u8(a8, 4);
+        uint8x8x2_t z = vzip_u8(lo, hi);                 /* orden p0,p1,p2,...  */
+        uint8x16_t a16 = vcombine_u8(z.val[0], z.val[1]);
+        A = vmulq_u8(a16, vdupq_n_u8(17));
+    } else {
+        /* DXT5: 16 indices de 3 bits (48 bits) contra la paleta de 8 alfas. */
+        uint8_t aidx[16];
+        for (int p = 0; p < 16; p++) aidx[p] = (uint8_t)((a_bits >> (p * 3)) & 7u);
+        uint8_t aTab[16];
+        memset(aTab, 0, sizeof(aTab));
+        for (int k = 0; k < 8; k++) aTab[k] = a_pal[k];
+        A = vqtbl1q_u8(vld1q_u8(aTab), vld1q_u8(aidx));
+    }
+
+    /* Planar -> intercalado RGBA. Cada fila del bloque son 16 bytes. */
+    uint8x16x2_t rg = vzipq_u8(R, G);
+    uint8x16x2_t ba = vzipq_u8(B, A);
+    uint16x8x2_t out01 = vzipq_u16(vreinterpretq_u16_u8(rg.val[0]),
+                                   vreinterpretq_u16_u8(ba.val[0]));
+    uint16x8x2_t out23 = vzipq_u16(vreinterpretq_u16_u8(rg.val[1]),
+                                   vreinterpretq_u16_u8(ba.val[1]));
+
+    uint8_t *p0 = dst + ((by * 4u) * w + bx * 4u) * 4u;
+    vst1q_u8(p0,            vreinterpretq_u8_u16(out01.val[0])); /* fila 0 */
+    vst1q_u8(p0 + w * 4u,   vreinterpretq_u8_u16(out01.val[1])); /* fila 1 */
+    vst1q_u8(p0 + 2u*w * 4u,vreinterpretq_u8_u16(out23.val[0])); /* fila 2 */
+    vst1q_u8(p0 + 3u*w * 4u,vreinterpretq_u8_u16(out23.val[1])); /* fila 3 */
+}
+#endif /* __aarch64__ */
+
+static int bleed_transparent_rgb(uint8_t *rgba, uint32_t w, uint32_t h) {
     uint32_t npix = w * h;
     int has_zero = 0, has_opaque = 0;
     for (uint32_t i = 0; i < npix; i++) {
@@ -2393,7 +3726,7 @@ static void bleed_transparent_rgb(uint8_t *rgba, uint32_t w, uint32_t h) {
         else has_opaque = 1;
         if (has_zero && has_opaque) break;
     }
-    if (!has_zero || !has_opaque) return;
+    if (!has_zero || !has_opaque) return 0;
     for (uint32_t y = 0; y < h; y++) {
         for (uint32_t x = 0; x < w; x++) {
             uint32_t idx = (y * w + x) * 4u;
@@ -2421,6 +3754,34 @@ static void bleed_transparent_rgb(uint8_t *rgba, uint32_t w, uint32_t h) {
                 rgba[idx + 2u] = (uint8_t)(bs / cnt);
             }
         }
+    }
+    return 1;
+}
+
+static uint32_t calc_d3d_surface_bytes(uint32_t fmt, uint32_t w, uint32_t h) {
+    switch (fmt) {
+    case 41u: /* D3DFMT_P8 */
+    case 28u: /* D3DFMT_A8 */
+    case 50u: /* D3DFMT_L8 */
+        return w * h;
+    case 21u: /* D3DFMT_A8R8G8B8 */
+    case 22u: /* D3DFMT_X8R8G8B8 */
+        return w * h * 4u;
+    case 20u: /* D3DFMT_R8G8B8 */
+        return w * h * 3u;
+    case 23u: /* D3DFMT_R5G6B5 */
+    case 24u: /* D3DFMT_X1R5G5B5 */
+    case 25u: /* D3DFMT_A1R5G5B5 */
+    case 26u: /* D3DFMT_A4R4G4B4 */
+    case 51u: /* D3DFMT_A8L8 */
+        return w * h * 2u;
+    case 0x31545844u: /* DXT1 */
+        return ((w + 3u) / 4u) * ((h + 3u) / 4u) * 8u;
+    case 0x33545844u: /* DXT3 */
+    case 0x35545844u: /* DXT5 */
+        return ((w + 3u) / 4u) * ((h + 3u) / 4u) * 16u;
+    default:
+        return 0u;
     }
 }
 
@@ -2458,21 +3819,54 @@ static Mc2HostTex *ensure_host_texture_rgba(uint32_t tex_va) {
         return ht;
     }
 
+    const uint32_t src_bytes = calc_d3d_surface_bytes(fmt, w, h);
+    const int src_in_bounds = (src_bytes > 0u && data_va <= GUEST_MEM_SIZE && src_bytes <= GUEST_MEM_SIZE - data_va);
+    const uint8_t *src = guest_ptr(data_va);
+    if (src_in_bounds && ht->rgba && ht->width == w && ht->height == h && ht->format == fmt &&
+        (fmt != 41u || (ht->decoded_pal_idx == pal_idx && ht->decoded_pal_ver == pal_ver)) &&
+        ht->src_copy && ht->src_copy_bytes == src_bytes &&
+        memcmp(ht->src_copy, src, src_bytes) == 0) {
+        ht->decoded_dirty_ver = dirty_ver;
+        return ht;
+    }
+
     if (!ht->rgba || ht->width != w || ht->height != h) {
-        free(ht->rgba);
-        ht->rgba = (uint8_t *)malloc((size_t)w * (size_t)h * 4u);
-        if (!ht->rgba) return NULL;
+        uint8_t *new_rgba = (uint8_t *)malloc((size_t)w * (size_t)h * 4u);
+        if (!new_rgba) return NULL;
+        if (ht->rgba) {
+            defer_free_host_rgba(ht->rgba);
+        }
+        ht->rgba = new_rgba;
         ht->width = w;
         ht->height = h;
+    }
+    if (src_in_bounds && src_bytes <= (8u * 1024u * 1024u)) {
+        if (!ht->src_copy || ht->src_copy_bytes != src_bytes) {
+            uint8_t *nc = (uint8_t *)realloc(ht->src_copy, src_bytes);
+            if (nc) {
+                ht->src_copy = nc;
+                ht->src_copy_bytes = src_bytes;
+            }
+        }
+        if (ht->src_copy && ht->src_copy_bytes == src_bytes) {
+            memcpy(ht->src_copy, src, src_bytes);
+        }
+    } else if (ht->src_copy) {
+        free(ht->src_copy);
+        ht->src_copy = NULL;
+        ht->src_copy_bytes = 0;
     }
     ht->format = fmt;
     ht->decoded_dirty_ver = dirty_ver;
     ht->decoded_pal_idx = pal_idx;
     ht->decoded_pal_ver = pal_ver;
+    ht->bleed_done = 0;
+    /* La version de subida a GL solo cambia cuando el contenido decodificado cambia.
+       src_copy + memcmp evita re-decodificar y resubir texturas que el juego
+       bloquea/desbloquea cada frame sin modificar sus bytes (UI, video, espejos). */
     ht->gl_tex_version = g_next_tex_serial++;
     if (ht->gl_tex_version == 0) ht->gl_tex_version = g_next_tex_serial++;
 
-    const uint8_t *src = guest_ptr(data_va);
     uint8_t *dst = ht->rgba;
     uint32_t npix = w * h;
 
@@ -2493,16 +3887,38 @@ static Mc2HostTex *ensure_host_texture_rgba(uint32_t tex_va) {
             dst[i * 4 + 3] = has_alpha ? pal[idx * 4 + 3] : 255u;
         }
     } else if (fmt == 21u || fmt == 22u) { /* A8R8G8B8 (21) or X8R8G8B8 (22) */
-        for (uint32_t i = 0; i < npix; i++) {
+        /* Swap B y R en un solo recorrido (NEON en aarch64). En fmt 22 (X8R8G8B8)
+           se fuerza alpha=255 en la misma pasada. */
+        const int force_opaque = (fmt == 22u);
+        uint32_t i = 0;
+#if defined(__aarch64__)
+        {
+            const uint8x16_t mask_br = vreinterpretq_u8_u32(vdupq_n_u32(0x00FF00FFu));
+            const uint8x16_t mask_a = vreinterpretq_u8_u32(vdupq_n_u32(0xFF000000u));
+            if (force_opaque) {
+                for (; i + 4u <= npix; i += 4u) {
+                    uint8x16_t px = vld1q_u8(src + i * 4u);
+                    uint8x16_t rb = vandq_u8(px, mask_br);
+                    rb = vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(rb)));
+                    px = vorrq_u8(vbslq_u8(mask_br, rb, px), mask_a);
+                    vst1q_u8(dst + i * 4u, px);
+                }
+            } else {
+                for (; i + 4u <= npix; i += 4u) {
+                    uint8x16_t px = vld1q_u8(src + i * 4u);
+                    uint8x16_t rb = vandq_u8(px, mask_br);
+                    rb = vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(rb)));
+                    px = vbslq_u8(mask_br, rb, px);
+                    vst1q_u8(dst + i * 4u, px);
+                }
+            }
+        }
+#endif
+        for (; i < npix; i++) {
             dst[i * 4 + 0] = src[i * 4 + 2]; /* R */
             dst[i * 4 + 1] = src[i * 4 + 1]; /* G */
             dst[i * 4 + 2] = src[i * 4 + 0]; /* B */
-            if (fmt == 21u) {
-                dst[i * 4 + 3] = src[i * 4 + 3];
-            } else {
-                /* Format 22 (X8R8G8B8) is strictly opaque RGB in Direct3D 9 */
-                dst[i * 4 + 3] = 255u;
-            }
+            dst[i * 4 + 3] = force_opaque ? 255u : src[i * 4 + 3];
         }
     } else if (fmt == 20u) { /* R8G8B8 (3 bytes B,G,R) */
         for (uint32_t i = 0; i < npix; i++) {
@@ -2542,6 +3958,9 @@ static Mc2HostTex *ensure_host_texture_rgba(uint32_t tex_va) {
         uint32_t bw = (w + 3u) / 4u;
         uint32_t bh = (h + 3u) / 4u;
         uint32_t block_bytes = is_dxt1 ? 8u : 16u;
+#if defined(__aarch64__)
+        const int use_dxt_neon = dxt_neon_ready();
+#endif
         for (uint32_t by = 0; by < bh; by++) {
             for (uint32_t bx = 0; bx < bw; bx++) {
                 const uint8_t *blk = src + (by * bw + bx) * block_bytes;
@@ -2564,9 +3983,18 @@ static Mc2HostTex *ensure_host_texture_rgba(uint32_t tex_va) {
                         a_pal[6] = 0;
                         a_pal[7] = 255;
                     }
-                    for (int k = 0; k < 6; k++)
-                        a_bits |= ((uint64_t)blk[2 + k]) << (8 * k);
+                for (int k = 0; k < 6; k++)
+                    a_bits |= ((uint64_t)blk[2 + k]) << (8 * k);
                 }
+#if defined(__aarch64__)
+                /* Camino rapido NEON: bloque integro dentro de la textura. */
+                if ((bx * 4u + 4u) <= w && (by * 4u + 4u) <= h && use_dxt_neon) {
+                    dxt_store_block_neon(blk, cblk, (const uint8_t (*)[4])colors, lut,
+                                         a_pal, a_bits, is_dxt1, is_dxt3,
+                                         dst, w, bx, by);
+                    continue;
+                }
+#endif
                 for (uint32_t py = 0; py < 4; py++) {
                     uint32_t y = by * 4 + py;
                     if (y >= h) continue;
@@ -2625,9 +4053,16 @@ static Mc2HostTex *ensure_host_texture_rgba(uint32_t tex_va) {
         memset(dst, 255, (size_t)npix * 4u);
     }
 
+    ht->alpha_bleed = 0;
     if (fmt == 41u || fmt == 21u || fmt == 25u || fmt == 26u ||
         fmt == 0x31545844u || fmt == 0x33545844u || fmt == 0x35545844u) {
-        bleed_transparent_rgb(dst, w, h);
+        /* El bleed solo aporta al filtrar con mipmaps/minificacion; en texturas de UI
+           (pequenas o actualizadas cada frame) es coste puro de CPU. Se detecta una sola
+           vez por decodificacion para que el render no vuelva a recorrer la textura. */
+        if (w >= 64u && h >= 64u) {
+            ht->alpha_bleed = bleed_transparent_rgb(dst, w, h) ? 1u : 0u;
+            ht->bleed_done = 1;
+        }
     }
 
     return ht;
@@ -3110,6 +4545,27 @@ static void mat4_mul_d3d(float out[16], const float a[16], const float b[16]) {
     }
 }
 
+static volatile float g_ws_x_scale = 1.0f;
+static volatile float g_ws_fov_scale = 1.0f;
+
+void mc2_pc_set_widescreen(float x_scale, float fov_scale) {
+    if (!(x_scale > 0.1f && x_scale < 4.0f)) x_scale = 1.0f;
+    if (!(fov_scale > 0.4f && fov_scale < 2.5f)) fov_scale = 1.0f;
+    g_ws_x_scale = x_scale;
+    g_ws_fov_scale = fov_scale;
+}
+
+static inline void apply_widescreen_to_wvp(float r0[4], float r1[4], const float r3[4]) {
+    if (g_cur_rt_tex_va != 0u) return;
+    const float xs_base = g_ws_x_scale;
+    const float ys = g_ws_fov_scale;
+    if (xs_base == 1.0f && ys == 1.0f) return;
+    if (fabsf(r3[0]) + fabsf(r3[1]) + fabsf(r3[2]) <= 0.001f) return;
+    const float xs = xs_base * ys;
+    r0[0] *= xs; r0[1] *= xs; r0[2] *= xs; r0[3] *= xs;
+    r1[0] *= ys; r1[1] *= ys; r1[2] *= ys; r1[3] *= ys;
+}
+
 static void get_current_wvp_rows(float r0[4], float r1[4], float r2[4], float r3[4]) {
     /* Prefer c4..c7 if uploaded via SetVertexShaderConstantF or 0x8585C8 from sub_005EDB60 */
     if (g_cur_vshader != 0 && g_vs_has_c4_wvp) {
@@ -3117,6 +4573,7 @@ static void get_current_wvp_rows(float r0[4], float r1[4], float r2[4], float r3
         memcpy(r1, g_vs_const[5], 16);
         memcpy(r2, g_vs_const[6], 16);
         memcpy(r3, g_vs_const[7], 16);
+        apply_widescreen_to_wvp(r0, r1, r3);
         return;
     }
     /* Check if guest global 0x8585C8 has a valid transposed WVP matrix */
@@ -3127,18 +4584,27 @@ static void get_current_wvp_rows(float r0[4], float r1[4], float r2[4], float r3
         memcpy(r1, guest_wvp + 4, 16);
         memcpy(r2, guest_wvp + 8, 16);
         memcpy(r3, guest_wvp + 12, 16);
+        apply_widescreen_to_wvp(r0, r1, r3);
         return;
     }
-    /* Otherwise multiply World * View * Projection and transpose into rows */
-    float wv[16], wvp[16];
-    mat4_mul_d3d(wv, g_mat_world, g_mat_view);
-    mat4_mul_d3d(wvp, wv, g_mat_proj);
-    for (int i = 0; i < 4; i++) {
-        r0[i] = wvp[i * 4 + 0];
-        r1[i] = wvp[i * 4 + 1];
-        r2[i] = wvp[i * 4 + 2];
-        r3[i] = wvp[i * 4 + 3];
+    /* Otherwise multiply World * View * Projection and transpose into rows (cached until SetTransform) */
+    if (g_wvp_dirty) {
+        float wv[16], wvp[16];
+        mat4_mul_d3d(wv, g_mat_world, g_mat_view);
+        mat4_mul_d3d(wvp, wv, g_mat_proj);
+        for (int i = 0; i < 4; i++) {
+            g_cached_wvp_r0[i] = wvp[i * 4 + 0];
+            g_cached_wvp_r1[i] = wvp[i * 4 + 1];
+            g_cached_wvp_r2[i] = wvp[i * 4 + 2];
+            g_cached_wvp_r3[i] = wvp[i * 4 + 3];
+        }
+        g_wvp_dirty = 0;
     }
+    memcpy(r0, g_cached_wvp_r0, 16);
+    memcpy(r1, g_cached_wvp_r1, 16);
+    memcpy(r2, g_cached_wvp_r2, 16);
+    memcpy(r3, g_cached_wvp_r3, 16);
+    apply_widescreen_to_wvp(r0, r1, r3);
 }
 
 static uint32_t prim_to_vert_count(uint32_t prim_type, uint32_t prim_count) {
@@ -3153,102 +4619,176 @@ static uint32_t prim_to_vert_count(uint32_t prim_type, uint32_t prim_count) {
     }
 }
 
-static uint8_t eval_tss_chan(uint32_t op, uint32_t a1, uint32_t a2,
-                             uint8_t d_val, uint8_t tf_val, int has_tex, uint8_t *out_use_tex) {
+typedef struct {
+    uint8_t mode;    /* 0 = diffuse, 1 = 255, 2 = tfactor, 3 = (diffuse * tfactor) / 255 */
+    uint8_t use_tex;
+} Stage0ChanPlan;
+
+typedef struct {
+    uint8_t rgb_mode;
+    uint8_t a_mode;
+    uint8_t use_tex_rgb;
+    uint8_t use_tex_a;
+    uint8_t tf_r, tf_g, tf_b, tf_a;
+} Stage0Plan;
+
+static Stage0ChanPlan build_stage0_chan_plan(uint32_t op, uint32_t a1, uint32_t a2, int has_tex) {
+    Stage0ChanPlan p;
     uint32_t s1 = a1 & 0xFu;
     uint32_t s2 = a2 & 0xFu;
     if (op == 1u) { /* D3DTOP_DISABLE */
-        *out_use_tex = 0;
-        return d_val;
+        p.use_tex = 0; p.mode = 0; return p;
     }
     if (op == 2u || op == 3u) { /* SELECTARG1 / SELECTARG2 */
         uint32_t arg = (op == 2u) ? s1 : s2;
         if (arg == 2u) { /* D3DTA_TEXTURE */
             if (has_tex) {
-                *out_use_tex = 1;
-                return 255u;
+                p.use_tex = 1; p.mode = 1; return p;
             }
             arg = (op == 2u) ? s2 : s1;
         }
-        *out_use_tex = 0;
-        if (arg == 3u) return tf_val; /* D3DTA_TFACTOR */
-        return d_val;                 /* D3DTA_DIFFUSE / CURRENT */
+        p.use_tex = 0;
+        p.mode = (arg == 3u) ? 2u : 0u;
+        return p;
     }
-    /* MODULATE or fallback binary op */
     int has_t1 = (s1 == 2u), has_t2 = (s2 == 2u);
     int has_f1 = (s1 == 3u), has_f2 = (s2 == 3u);
     if (has_t1 || has_t2) {
-        *out_use_tex = (uint8_t)(has_tex ? 1 : 0);
-        if (has_t1 && has_t2) return 255u;
-        if (has_f1 || has_f2) return tf_val;
-        return d_val;
+        p.use_tex = (uint8_t)(has_tex ? 1 : 0);
+        if (has_t1 && has_t2) { p.mode = 1; return p; }
+        if (has_f1 || has_f2) { p.mode = 2; return p; }
+        p.mode = 0; return p;
     }
-    *out_use_tex = 0;
-    if (has_f1 && has_f2) return tf_val;
-    if (has_f1 || has_f2) return (uint8_t)(((uint32_t)d_val * (uint32_t)tf_val) / 255u);
-    return d_val;
+    p.use_tex = 0;
+    if (has_f1 && has_f2) { p.mode = 2; return p; }
+    if (has_f1 || has_f2) { p.mode = 3; return p; }
+    p.mode = 0; return p;
 }
 
-static void apply_stage0_color(Mc2Vertex *out_v, uint32_t diffuse, int is_cpv_stream1,
-                               int has_tex, uint8_t *out_utex_rgb, uint8_t *out_utex_a) {
+static Stage0Plan build_stage0_plan(int has_tex) {
+    Stage0Plan sp;
     uint32_t tf = g_render_state[60];
+    sp.tf_r = (uint8_t)((tf >> 16) & 0xFFu);
+    sp.tf_g = (uint8_t)((tf >> 8) & 0xFFu);
+    sp.tf_b = (uint8_t)(tf & 0xFFu);
+    sp.tf_a = (uint8_t)((tf >> 24) & 0xFFu);
+    Stage0ChanPlan cp = build_stage0_chan_plan(g_tss[0][1], g_tss[0][2], g_tss[0][3], has_tex);
+    Stage0ChanPlan ap = build_stage0_chan_plan(g_tss[0][4], g_tss[0][5], g_tss[0][6], has_tex);
+    sp.rgb_mode = cp.mode;
+    sp.use_tex_rgb = cp.use_tex;
+    sp.a_mode = ap.mode;
+    sp.use_tex_a = ap.use_tex;
+    return sp;
+}
+
+static inline void apply_stage0_plan(Mc2Vertex *out_v, uint32_t diffuse, int is_cpv_stream1,
+                                     const Stage0Plan *sp) {
     uint8_t d_r = (uint8_t)((diffuse >> 16) & 0xFFu);
     uint8_t d_g = (uint8_t)((diffuse >> 8) & 0xFFu);
     uint8_t d_b = (uint8_t)(diffuse & 0xFFu);
     uint8_t d_a = (uint8_t)((diffuse >> 24) & 0xFFu);
-    /* AgeEngine CPV stream 1 often leaves vertex diffuse alpha as 0 when unused by fixed-function alpha;
-       default only stream1 CPV alpha==0 to 255 so TFACTOR/XYZRHW/FVF alphas remain exact. */
     if (is_cpv_stream1 && d_a == 0) {
         d_a = 255u;
     }
-    uint8_t tf_r = (uint8_t)((tf >> 16) & 0xFFu);
-    uint8_t tf_g = (uint8_t)((tf >> 8) & 0xFFu);
-    uint8_t tf_b = (uint8_t)(tf & 0xFFu);
-    uint8_t tf_a = (uint8_t)((tf >> 24) & 0xFFu);
-
-    uint8_t dummy = 0;
-    out_v->r = eval_tss_chan(g_tss[0][1], g_tss[0][2], g_tss[0][3], d_r, tf_r, has_tex, out_utex_rgb);
-    out_v->g = eval_tss_chan(g_tss[0][1], g_tss[0][2], g_tss[0][3], d_g, tf_g, has_tex, &dummy);
-    out_v->b = eval_tss_chan(g_tss[0][1], g_tss[0][2], g_tss[0][3], d_b, tf_b, has_tex, &dummy);
-    out_v->a = eval_tss_chan(g_tss[0][4], g_tss[0][5], g_tss[0][6], d_a, tf_a, has_tex, out_utex_a);
+    if (sp->rgb_mode == 0u && sp->a_mode == 0u) {
+        out_v->r = d_r; out_v->g = d_g; out_v->b = d_b; out_v->a = d_a;
+        return;
+    }
+    switch (sp->rgb_mode) {
+    case 0: out_v->r = d_r; out_v->g = d_g; out_v->b = d_b; break;
+    case 1: out_v->r = 255u; out_v->g = 255u; out_v->b = 255u; break;
+    case 2: out_v->r = sp->tf_r; out_v->g = sp->tf_g; out_v->b = sp->tf_b; break;
+    default:
+        out_v->r = (uint8_t)(((uint32_t)d_r * (uint32_t)sp->tf_r) / 255u);
+        out_v->g = (uint8_t)(((uint32_t)d_g * (uint32_t)sp->tf_g) / 255u);
+        out_v->b = (uint8_t)(((uint32_t)d_b * (uint32_t)sp->tf_b) / 255u);
+        break;
+    }
+    switch (sp->a_mode) {
+    case 0: out_v->a = d_a; break;
+    case 1: out_v->a = 255u; break;
+    case 2: out_v->a = sp->tf_a; break;
+    default: out_v->a = (uint8_t)(((uint32_t)d_a * (uint32_t)sp->tf_a) / 255u); break;
+    }
 }
 
-/* Compute MC2 directional (c0..c2 diffuse, c12..c14 -dir) + ambient (c3) * material (c11) vertex color. */
-static uint32_t compute_mc2_lighting(float wnx, float wny, float wnz) {
+/* Precomputed directional (c0..c2 diffuse, c12..c14 -dir) + ambient (c3) * material (c11) plan per draw call. */
+typedef struct {
+    int bypass_white;
+    float amb_r, amb_g, amb_b;
+    float l0_r, l0_g, l0_b;
+    float l1_r, l1_g, l1_b;
+    float l2_r, l2_g, l2_b;
+    float d0x, d0y, d0z;
+    float d1x, d1y, d1z;
+    float d2x, d2y, d2z;
+    uint32_t alpha_shifted;
+} Mc2LightPlan;
+
+static void build_mc2_light_plan(Mc2LightPlan *lp) {
     float mat_r = g_vs_const[11][0];
     float mat_g = g_vs_const[11][1];
     float mat_b = g_vs_const[11][2];
     float mat_a = g_vs_const[11][3];
     if (mat_r == 0.0f && mat_g == 0.0f && mat_b == 0.0f && mat_a == 0.0f) {
-        return 0xFFFFFFFFu;
+        lp->bypass_white = 1;
+        return;
     }
+    lp->bypass_white = 0;
+    lp->amb_r = g_vs_const[3][0] * mat_r;
+    lp->amb_g = g_vs_const[3][1] * mat_g;
+    lp->amb_b = g_vs_const[3][2] * mat_b;
+    lp->l0_r = g_vs_const[0][0] * mat_r;
+    lp->l0_g = g_vs_const[0][1] * mat_g;
+    lp->l0_b = g_vs_const[0][2] * mat_b;
+    lp->l1_r = g_vs_const[1][0] * mat_r;
+    lp->l1_g = g_vs_const[1][1] * mat_g;
+    lp->l1_b = g_vs_const[1][2] * mat_b;
+    lp->l2_r = g_vs_const[2][0] * mat_r;
+    lp->l2_g = g_vs_const[2][1] * mat_g;
+    lp->l2_b = g_vs_const[2][2] * mat_b;
+    lp->d0x = g_vs_const[12][0]; lp->d0y = g_vs_const[12][1]; lp->d0z = g_vs_const[12][2];
+    lp->d1x = g_vs_const[13][0]; lp->d1y = g_vs_const[13][1]; lp->d1z = g_vs_const[13][2];
+    lp->d2x = g_vs_const[14][0]; lp->d2y = g_vs_const[14][1]; lp->d2z = g_vs_const[14][2];
+    float la = mat_a;
+    if (la < 0.0f) la = 0.0f; else if (la > 1.0f) la = 1.0f;
+    lp->alpha_shifted = ((uint32_t)(la * 255.0f + 0.5f)) << 24;
+}
+
+static inline uint32_t compute_mc2_lighting_fast(const Mc2LightPlan *lp, float wnx, float wny, float wnz) {
+    if (lp->bypass_white) return 0xFFFFFFFFu;
     float len2 = wnx * wnx + wny * wny + wnz * wnz;
-    if (len2 > 1e-6f) {
+    if (len2 > 1e-6f && fabsf(len2 - 1.0f) > 2e-3f) {
         float inv = 1.0f / sqrtf(len2);
         wnx *= inv;
         wny *= inv;
         wnz *= inv;
     }
-    float d0 = wnx * g_vs_const[12][0] + wny * g_vs_const[12][1] + wnz * g_vs_const[12][2];
-    float d1 = wnx * g_vs_const[13][0] + wny * g_vs_const[13][1] + wnz * g_vs_const[13][2];
-    float d2 = wnx * g_vs_const[14][0] + wny * g_vs_const[14][1] + wnz * g_vs_const[14][2];
+    float d0 = wnx * lp->d0x + wny * lp->d0y + wnz * lp->d0z;
+    float d1 = wnx * lp->d1x + wny * lp->d1y + wnz * lp->d1z;
+    float d2 = wnx * lp->d2x + wny * lp->d2y + wnz * lp->d2z;
     if (d0 < 0.0f) d0 = 0.0f;
     if (d1 < 0.0f) d1 = 0.0f;
     if (d2 < 0.0f) d2 = 0.0f;
-    float lr = (g_vs_const[3][0] + d0 * g_vs_const[0][0] + d1 * g_vs_const[1][0] + d2 * g_vs_const[2][0]) * mat_r;
-    float lg = (g_vs_const[3][1] + d0 * g_vs_const[0][1] + d1 * g_vs_const[1][1] + d2 * g_vs_const[2][1]) * mat_g;
-    float lb = (g_vs_const[3][2] + d0 * g_vs_const[0][2] + d1 * g_vs_const[1][2] + d2 * g_vs_const[2][2]) * mat_b;
-    float la = mat_a;
+    float lr = lp->amb_r + d0 * lp->l0_r + d1 * lp->l1_r + d2 * lp->l2_r;
+    float lg = lp->amb_g + d0 * lp->l0_g + d1 * lp->l1_g + d2 * lp->l2_g;
+    float lb = lp->amb_b + d0 * lp->l0_b + d1 * lp->l1_b + d2 * lp->l2_b;
     if (lr < 0.0f) lr = 0.0f; else if (lr > 1.0f) lr = 1.0f;
     if (lg < 0.0f) lg = 0.0f; else if (lg > 1.0f) lg = 1.0f;
     if (lb < 0.0f) lb = 0.0f; else if (lb > 1.0f) lb = 1.0f;
-    if (la < 0.0f) la = 0.0f; else if (la > 1.0f) la = 1.0f;
     uint32_t cr = (uint32_t)(lr * 255.0f + 0.5f);
     uint32_t cg = (uint32_t)(lg * 255.0f + 0.5f);
     uint32_t cb = (uint32_t)(lb * 255.0f + 0.5f);
-    uint32_t ca = (uint32_t)(la * 255.0f + 0.5f);
-    return (ca << 24) | (cr << 16) | (cg << 8) | cb;
+    return lp->alpha_shifted | (cr << 16) | (cg << 8) | cb;
 }
+
+/* Cache de deduplicacion de vertices por draw call (solo mallas indexadas).
+   Usa contador generacional para invalidar en O(1) sin memset entre draws. */
+#define DC_VCACHE_SIZE 1024u
+static uint32_t g_dc_vcache_gen[DC_VCACHE_SIZE];
+static uint32_t g_dc_vcache_key[DC_VCACHE_SIZE];
+static uint32_t g_dc_vcache_out[DC_VCACHE_SIZE];
+static uint32_t g_dc_vcache_cur_gen = 0;
 
 static int transform_pos_by_vs3x4(uint32_t reg, float px, float py, float pz, float out_p[3]) {
     if (reg < 16u || reg + 2u >= 96u) return 0;
@@ -3270,8 +4810,9 @@ static void rotate_norm_by_vs3x3(uint32_t reg, float nx, float ny, float nz, flo
 
 static void extract_one_vertex(Mc2Vertex *out_v, const uint8_t *v0_ptr, const uint8_t *v1_ptr,
                                uint32_t stride0, const float r0[4], const float r1[4],
-                               const float r2[4], const float r3[4], int has_tex,
-                               uint8_t *out_utex_rgb, uint8_t *out_utex_a) {
+                               const float r2[4], const float r3[4],
+                               const Stage0Plan *sp, const Mc2LightPlan *lp,
+                               uint32_t decl2, uint32_t decl3, uint32_t decl4) {
     float px = 0.0f, py = 0.0f, pz = 0.0f;
     uint32_t diffuse = 0xFFFFFFFFu;
     float u = 0.0f, v = 0.0f;
@@ -3317,7 +4858,7 @@ static void extract_one_vertex(Mc2Vertex *out_v, const uint8_t *v0_ptr, const ui
         out_v->y = 1.0f - ((sy + 0.5f) / devH) * 2.0f;
         out_v->z = sz * 2.0f - 1.0f;
         out_v->w = 1.0f;
-        apply_stage0_color(out_v, diffuse, 0, has_tex, out_utex_rgb, out_utex_a);
+        apply_stage0_plan(out_v, diffuse, 0, sp);
         out_v->u = u;
         out_v->v = v;
         out_v->u1 = ((g_tss[1][11] & 0xFFFFu) == 1u && has_uv1) ? u1 : u;
@@ -3353,7 +4894,7 @@ static void extract_one_vertex(Mc2Vertex *out_v, const uint8_t *v0_ptr, const ui
             memcpy(&diffuse, v0_ptr + off, 4);
             off += 4;
         } else if (has_normal && g_render_state[137]) {
-            diffuse = compute_mc2_lighting(wnx, wny, wnz);
+            diffuse = compute_mc2_lighting_fast(lp, wnx, wny, wnz);
         }
         if (g_cur_fvf & 0x80u) off += 4;  /* D3DFVF_SPECULAR */
         if ((g_cur_fvf & 0xF00u) >= 0x100u) {
@@ -3366,10 +4907,7 @@ static void extract_one_vertex(Mc2Vertex *out_v, const uint8_t *v0_ptr, const ui
             }
         }
     } else {
-        /* MC2 D3DVERTEXELEMENT9 declarations (created in sub_005FC170) */
-        uint32_t decl2 = guest_read32(0x85CCE0u); /* stride 36: pos(0), bone_idx(12), norm(16), uv0(28) */
-        uint32_t decl3 = guest_read32(0x85CCE4u); /* stride 44: pos(0), bone_idx(12), weights2(16), norm(24), uv0(36) */
-        uint32_t decl4 = guest_read32(0x85CCE8u); /* stride 32: pos(0), norm(12), uv0(24) */
+        /* MC2 D3DVERTEXELEMENT9 declarations (hoisted per draw call) */
         if ((decl3 && g_cur_vdecl == decl3) || stride0 == 44u) {
             uint32_t regs[3] = { v0_ptr[14], v0_ptr[13], v0_ptr[12] };
             float w0 = 0.0f, w1 = 0.0f;
@@ -3384,9 +4922,14 @@ static void extract_one_vertex(Mc2Vertex *out_v, const uint8_t *v0_ptr, const ui
             memcpy(&v, v0_ptr + 40, 4);
             float acc[3] = { 0.0f, 0.0f, 0.0f };
             float w_sum = 0.0f;
+            /* Solo los huesos con peso real: la mayoria de los vertices de un modelo
+               tienen un unico hueso dominante y los otros dos pesos valen 0. */
+            int bone0 = (int)(ws[0] != 0.0f);
+            int bone1 = (int)(ws[1] != 0.0f);
             for (int k = 0; k < 3; k++) {
+                if (!ws[k]) continue;
                 float tp[3];
-                if (ws[k] != 0.0f && transform_pos_by_vs3x4(regs[k], px, py, pz, tp)) {
+                if (transform_pos_by_vs3x4(regs[k], px, py, pz, tp)) {
                     acc[0] += tp[0] * ws[k];
                     acc[1] += tp[1] * ws[k];
                     acc[2] += tp[2] * ws[k];
@@ -3397,11 +4940,11 @@ static void extract_one_vertex(Mc2Vertex *out_v, const uint8_t *v0_ptr, const ui
                 px = acc[0]; py = acc[1]; pz = acc[2];
             }
             float wn[3];
-            rotate_norm_by_vs3x3(regs[0], nx, ny, nz, wn);
+            rotate_norm_by_vs3x3(regs[bone0 ? 0 : (bone1 ? 1 : 2)], nx, ny, nz, wn);
             wpx = px; wpy = py; wpz = pz;
             wnx = wn[0]; wny = wn[1]; wnz = wn[2];
             have_world_norm = 1;
-            diffuse = compute_mc2_lighting(wn[0], wn[1], wn[2]);
+            diffuse = compute_mc2_lighting_fast(lp, wn[0], wn[1], wn[2]);
         } else if ((decl2 && g_cur_vdecl == decl2) || stride0 == 36u) {
             uint32_t reg = v0_ptr[14];
             float nx = 0.0f, ny = 0.0f, nz = 1.0f;
@@ -3419,7 +4962,7 @@ static void extract_one_vertex(Mc2Vertex *out_v, const uint8_t *v0_ptr, const ui
             wpx = px; wpy = py; wpz = pz;
             wnx = wn[0]; wny = wn[1]; wnz = wn[2];
             have_world_norm = 1;
-            diffuse = compute_mc2_lighting(wn[0], wn[1], wn[2]);
+            diffuse = compute_mc2_lighting_fast(lp, wn[0], wn[1], wn[2]);
         } else if ((decl4 && g_cur_vdecl == decl4) || stride0 == 32u) {
             float nx = 0.0f, ny = 0.0f, nz = 1.0f;
             memcpy(&nx, v0_ptr + 12, 4);
@@ -3445,7 +4988,7 @@ static void extract_one_vertex(Mc2Vertex *out_v, const uint8_t *v0_ptr, const ui
             }
             wnx = wn[0]; wny = wn[1]; wnz = wn[2];
             have_world_norm = 1;
-            diffuse = compute_mc2_lighting(wn[0], wn[1], wn[2]);
+            diffuse = compute_mc2_lighting_fast(lp, wn[0], wn[1], wn[2]);
         } else {
             /* decl0 (20B: pos(0), uv0(12)) or decl1 (28B: pos(0), uv0(12), uv1(20)) + stream1 CPV */
             if (stride0 >= 20u) {
@@ -3473,7 +5016,7 @@ static void extract_one_vertex(Mc2Vertex *out_v, const uint8_t *v0_ptr, const ui
     out_v->y = cy;
     out_v->z = cz * 2.0f - cw; /* D3D [0..w] -> GL [-w..w] */
     out_v->w = cw;
-    apply_stage0_color(out_v, diffuse, used_stream1_cpv, has_tex, out_utex_rgb, out_utex_a);
+    apply_stage0_plan(out_v, diffuse, used_stream1_cpv, sp);
     out_v->u = u;
     out_v->v = v;
 
@@ -3557,6 +5100,100 @@ static int d3d_stage_op_needs_tex(uint32_t op, uint32_t a1, uint32_t a2) {
     return (c1 == 2u || c2 == 2u);
 }
 
+static int batches_same_state(const Mc2DrawBatch *a, const Mc2DrawBatch *b) {
+    if (a->prim_type != b->prim_type ||
+        a->tex_va != b->tex_va ||
+        a->tex_w != b->tex_w ||
+        a->tex_h != b->tex_h ||
+        a->tex_version != b->tex_version ||
+        a->tex_rgba != b->tex_rgba ||
+        a->alpha_blend != b->alpha_blend ||
+        a->z_enable != b->z_enable ||
+        a->z_write != b->z_write ||
+        a->z_func != b->z_func ||
+        a->cull_mode != b->cull_mode ||
+        a->alpha_test != b->alpha_test ||
+        a->alpha_ref != b->alpha_ref ||
+        a->alpha_func != b->alpha_func ||
+        a->cwrite_mask != b->cwrite_mask ||
+        a->use_tex_rgb != b->use_tex_rgb ||
+        a->use_tex_alpha != b->use_tex_alpha ||
+        a->wrap_u != b->wrap_u ||
+        a->wrap_v != b->wrap_v ||
+        a->target_va != b->target_va ||
+        a->target_w != b->target_w ||
+        a->target_h != b->target_h ||
+        a->target_cube_face != b->target_cube_face ||
+        a->src_is_rt != b->src_is_rt ||
+        a->tex1_va != b->tex1_va ||
+        a->tex1_is_cube != b->tex1_is_cube ||
+        a->src1_is_rt != b->src1_is_rt ||
+        a->color_op1 != b->color_op1 ||
+        a->alpha_op1 != b->alpha_op1 ||
+        a->texture_factor != b->texture_factor ||
+        a->has_scissor != b->has_scissor ||
+        a->stencil_en != b->stencil_en ||
+        a->fog_enable != b->fog_enable ||
+        a->src_blend != b->src_blend ||
+        a->dst_blend != b->dst_blend ||
+        a->blend_op != b->blend_op ||
+        a->vp_x != b->vp_x || a->vp_y != b->vp_y ||
+        a->vp_w != b->vp_w || a->vp_h != b->vp_h) {
+        return 0;
+    }
+    if (a->stencil_en) {
+        if (a->stencil_func != b->stencil_func ||
+            a->stencil_ref != b->stencil_ref ||
+            a->stencil_mask != b->stencil_mask ||
+            a->stencil_wmask != b->stencil_wmask ||
+            a->stencil_fail != b->stencil_fail ||
+            a->stencil_zfail != b->stencil_zfail ||
+            a->stencil_pass != b->stencil_pass) {
+            return 0;
+        }
+    }
+    if (a->color_op1 > 1u || a->alpha_op1 > 1u) {
+        if (a->tex1_w != b->tex1_w ||
+            a->tex1_h != b->tex1_h ||
+            a->tex1_version != b->tex1_version ||
+            a->tex1_rgba != b->tex1_rgba ||
+            a->wrap_u1 != b->wrap_u1 ||
+            a->wrap_v1 != b->wrap_v1 ||
+            a->color1_arg1 != b->color1_arg1 ||
+            a->color1_arg2 != b->color1_arg2 ||
+            a->alpha1_arg1 != b->alpha1_arg1 ||
+            a->alpha1_arg2 != b->alpha1_arg2) {
+            return 0;
+        }
+    }
+    if (a->fog_enable) {
+        if (a->fog_mode != b->fog_mode ||
+            a->fog_color != b->fog_color ||
+            a->fog_start != b->fog_start ||
+            a->fog_end != b->fog_end ||
+            a->fog_density != b->fog_density) {
+            return 0;
+        }
+    }
+    if (a->hw_vtx != b->hw_vtx) return 0;
+    if (a->hw_vtx) {
+        if (a->hw_has_cpv != b->hw_has_cpv ||
+            a->hw_vb0_stride != b->hw_vb0_stride ||
+            a->hw_vb0_va != b->hw_vb0_va ||
+            a->hw_vb0_ver != b->hw_vb0_ver ||
+            a->hw_vb0_off != b->hw_vb0_off ||
+            a->hw_vb1_va != b->hw_vb1_va ||
+            a->hw_vb1_ver != b->hw_vb1_ver ||
+            a->hw_vb1_off != b->hw_vb1_off ||
+            a->hw_ib_va != b->hw_ib_va ||
+            a->hw_ib_ver != b->hw_ib_ver ||
+            memcmp(a->hw_wvp, b->hw_wvp, sizeof(a->hw_wvp)) != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static void record_draw_call(uint32_t prim_type, uint32_t prim_count,
                              const uint8_t *stream0_base, uint32_t stride0,
                              const uint8_t *stream1_base, uint32_t stride1,
@@ -3579,9 +5216,7 @@ static void record_draw_call(uint32_t prim_type, uint32_t prim_count,
     if (n_indices == 0 || n_indices > 65535u) return;
 
     Mc2RenderFrame *f = &g_render_frames[g_write_frame_idx];
-    if (f->vert_count + n_indices > MC2_MAX_VERTS ||
-        f->idx_count + n_indices > MC2_MAX_INDICES ||
-        f->batch_count >= MC2_MAX_BATCHES) {
+    if (f->batch_count >= MC2_MAX_BATCHES) {
         return;
     }
 
@@ -3601,49 +5236,361 @@ static void record_draw_call(uint32_t prim_type, uint32_t prim_count,
                     g_bound_tex[0], tw, th, td, ts, g_host_tex_count);
         }
     }
-    if (ht) { ht->ever_rendered = 1; ht->last_used_frame = g_frame_count; }
+    const uint32_t cur_build_frame = g_frame_count + 1u;
+    if (ht) { ht->ever_rendered = 1; ht->last_used_frame = cur_build_frame; }
     Mc2HostTex *ht1 = (!src1_is_rt && g_bound_tex[1]) ? ensure_host_texture_rgba(g_bound_tex[1]) : NULL;
-    if (ht1) { ht1->ever_rendered = 1; ht1->last_used_frame = g_frame_count; }
+    if (ht1) { ht1->ever_rendered = 1; ht1->last_used_frame = cur_build_frame; }
     int has_tex = src_is_rt ? 1 : ((ht && ht->rgba) ? 1 : 0);
-    uint8_t use_tex_rgb = 0;
-    uint8_t use_tex_alpha = 0;
 
-    uint32_t first_idx = f->idx_count;
-    uint32_t first_dif = 0xFFFFFFFFu;
-    for (uint32_t i = 0; i < n_indices; i++) {
-        uint32_t v_idx = 0;
-        if (idx_base) {
-            uint32_t raw_i = start_vert_or_idx + i;
-            if (idx_is_32bit) {
-                uint32_t v32 = 0;
-                memcpy(&v32, idx_base + raw_i * 4u, 4);
-                v_idx = (uint32_t)((int32_t)v32 + base_vertex_idx);
+    const Stage0Plan sp = build_stage0_plan(has_tex);
+    const uint8_t use_tex_rgb = sp.use_tex_rgb;
+    const uint8_t use_tex_alpha = sp.use_tex_a;
+
+    const uint32_t decl2 = g_use_vdecl ? guest_read32(0x85CCE0u) : 0u;
+    const uint32_t decl3 = g_use_vdecl ? guest_read32(0x85CCE4u) : 0u;
+    const uint32_t decl4 = g_use_vdecl ? guest_read32(0x85CCE8u) : 0u;
+    const uint32_t ttf1_cnt = g_tss[1][24] & 0xFFu;
+    const int stage1_active = (g_tss[1][1] > 1u || g_tss[1][4] > 1u) && (g_bound_tex[1] != 0u);
+    const int need_ttf1 = stage1_active && (ttf1_cnt >= 2u);
+    const int is_decl3 = (g_use_vdecl != 0) && ((decl3 && g_cur_vdecl == decl3) || stride0 == 44u);
+    const int is_decl2 = (g_use_vdecl != 0) && !is_decl3 && ((decl2 && g_cur_vdecl == decl2) || stride0 == 36u);
+    const int is_decl4 = (g_use_vdecl != 0) && !is_decl3 && !is_decl2 && ((decl4 && g_cur_vdecl == decl4) || stride0 == 32u);
+    const int is_static_world = (g_use_vdecl != 0) && !is_decl3 && !is_decl2 && !is_decl4 && !need_ttf1;
+    const int need_tci_decl4 = ((g_tss[1][11] & 0xFFFF0000u) != 0u) ||
+                               (g_cur_vshader != 0 && g_tss[1][1] != 1u && g_bound_tex[1] != 0u);
+    const int is_decl4_fast = is_decl4 && !need_tci_decl4 && !need_ttf1;
+
+    /* Hardware Vertex Transform (GPU): envia los VB/IB crudos de decl0/decl1 directos
+       al Vertex Shader GLES sin copiar ni transformar un solo vertice en CPU.
+       hw_cpv_mode: 0 = blanco(1,1,1,1), 1 = CPV rgba(a0->1), 2 = CPV rgb + a=1, 3 = rgb=1 + CPV a */
+    int use_hw_vtx = 0;
+    uint8_t hw_cpv_mode = 0;
+    uint32_t hw_vb0_va = 0, hw_vb0_size = 0, hw_vb0_ver = 0, hw_vb0_off = 0;
+    uint32_t hw_vb1_va = 0, hw_vb1_size = 0, hw_vb1_ver = 0, hw_vb1_off = 0;
+    uint32_t hw_ib_va = 0, hw_ib_size = 0, hw_ib_ver = 0;
+    const uint8_t *hw_vb0_ptr = NULL, *hw_vb1_ptr = NULL, *hw_ib_ptr = NULL;
+    if (g_hw_vtx_enabled && is_static_world && stride0 >= 20u && stride0 <= 64u &&
+        idx_base != NULL && !idx_is_32bit && base_vertex_idx >= 0 && g_fdump_req != 2 &&
+        sp.rgb_mode <= 1u && sp.a_mode <= 1u && g_stream_vb[0] != 0u && g_cur_ib != 0u &&
+        (g_stream_vb[1] == 0u || g_stream_stride[1] == 4u)) {
+        uint32_t vb0_dva = guest_read32(g_stream_vb[0] + 0x0C);
+        uint32_t ib_dva = guest_read32(g_cur_ib + 0x0C);
+        if (vb0_dva && ib_dva &&
+            stream0_base == guest_ptr(vb0_dva + g_stream_offset[0]) &&
+            idx_base == guest_ptr(ib_dva)) {
+            uint32_t v0sz = guest_read32(g_stream_vb[0] + 0x10);
+            uint32_t ibsz = guest_read32(g_cur_ib + 0x10);
+            uint32_t v0off = g_stream_offset[0] + (uint32_t)base_vertex_idx * stride0;
+            uint32_t ib_need = (start_vert_or_idx + n_indices) * 2u;
+            int need_vb1 = (sp.rgb_mode == 0u || sp.a_mode == 0u);
+            int vb1_ok = 1;
+            if (need_vb1 && g_stream_vb[1] != 0u && stream1_base != NULL) {
+                uint32_t vb1_dva = guest_read32(g_stream_vb[1] + 0x0C);
+                uint32_t v1sz = guest_read32(g_stream_vb[1] + 0x10);
+                uint32_t v1off = g_stream_offset[1] + (uint32_t)base_vertex_idx * 4u;
+                if (vb1_dva && stream1_base == guest_ptr(vb1_dva + g_stream_offset[1]) && v1off < v1sz) {
+                    hw_vb1_va = g_stream_vb[1];
+                    hw_vb1_ptr = guest_ptr(vb1_dva);
+                    hw_vb1_size = v1sz;
+                    hw_vb1_ver = guest_read32(hw_vb1_va + 0x24);
+                    hw_vb1_off = v1off;
+                } else {
+                    vb1_ok = 0;
+                }
+            }
+            if (vb1_ok && v0off < v0sz && ib_need <= ibsz) {
+                use_hw_vtx = 1;
+                if (hw_vb1_va != 0u) {
+                    if (sp.rgb_mode == 0u && sp.a_mode == 0u) hw_cpv_mode = 1u;
+                    else if (sp.rgb_mode == 0u && sp.a_mode == 1u) hw_cpv_mode = 2u;
+                    else if (sp.rgb_mode == 1u && sp.a_mode == 0u) hw_cpv_mode = 3u;
+                }
+                hw_vb0_va = g_stream_vb[0];
+                hw_vb0_ptr = guest_ptr(vb0_dva);
+                hw_vb0_size = v0sz;
+                hw_vb0_ver = guest_read32(hw_vb0_va + 0x24);
+                hw_vb0_off = v0off;
+                hw_ib_va = g_cur_ib;
+                hw_ib_ptr = guest_ptr(ib_dva);
+                hw_ib_size = ibsz;
+                hw_ib_ver = guest_read32(hw_ib_va + 0x24);
+                guest_write32(hw_vb0_va + 0x2C, cur_build_frame);
+                guest_write32(hw_ib_va + 0x2C, cur_build_frame);
+                if (hw_vb1_va) guest_write32(hw_vb1_va + 0x2C, cur_build_frame);
             } else {
-                uint16_t v16 = 0;
-                memcpy(&v16, idx_base + raw_i * 2u, 2);
-                v_idx = (uint32_t)((int32_t)v16 + base_vertex_idx);
+                g_hw_dbg[7]++;
             }
         } else {
-            v_idx = start_vert_or_idx + i;
+            g_hw_dbg[7]++;
         }
+    } else if (g_hw_vtx_enabled) {
+        if (!g_use_vdecl) g_hw_dbg[0]++;
+        else if (is_decl4) g_hw_dbg[1]++;
+        else if (is_decl2 || is_decl3) g_hw_dbg[2]++;
+        else if (!is_static_world || stride0 < 20u || stride0 > 64u) g_hw_dbg[3]++;
+        else if (!idx_base || idx_is_32bit || base_vertex_idx < 0 || !g_stream_vb[0] || !g_cur_ib) g_hw_dbg[4]++;
+        else if (sp.rgb_mode > 1u || sp.a_mode > 1u) g_hw_dbg[5]++;
+        else g_hw_dbg[6]++;
+    }
 
-        const uint8_t *v0_ptr = stream0_base + v_idx * stride0;
-        const uint8_t *v1_ptr = (stream1_base && stride1) ? (stream1_base + v_idx * stride1) : NULL;
-        uint32_t out_vi = f->vert_count++;
-        extract_one_vertex(&f->verts[out_vi], v0_ptr, v1_ptr, stride0, r0, r1, r2, r3,
-                           has_tex, &use_tex_rgb, &use_tex_alpha);
-        f->indices[f->idx_count++] = out_vi;
-        if (i == 0) {
-            uint32_t dif0 = 0xFFFFFFFFu;
-            if (!g_use_vdecl && (g_cur_fvf & 0x40u)) {
-                uint32_t off = ((g_cur_fvf & 0x0Eu) == 0x04u) ? 16u : ((g_cur_fvf & 0x10u) ? 24u : 12u);
-                memcpy(&dif0, v0_ptr + off, 4);
-            } else if (v1_ptr) {
-                memcpy(&dif0, v1_ptr, 4);
-            }
-            first_dif = dif0;
+    uint32_t first_idx = use_hw_vtx ? start_vert_or_idx : f->idx_count;
+    uint32_t first_dif = 0xFFFFFFFFu;
+
+    if (!use_hw_vtx) {
+    if (f->vert_count + n_indices > MC2_MAX_VERTS ||
+        f->idx_count + n_indices > MC2_MAX_INDICES) {
+        return;
+    }
+
+    Mc2LightPlan lp;
+    if (!is_static_world) {
+        build_mc2_light_plan(&lp);
+    }
+
+    int use_dedup = (idx_base != NULL && n_indices >= 6u && g_fdump_req != 2);
+    uint32_t dc_gen = 0;
+    if (use_dedup) {
+        dc_gen = ++g_dc_vcache_cur_gen;
+        if (dc_gen == 0u) {
+            memset(g_dc_vcache_gen, 0, sizeof(g_dc_vcache_gen));
+            dc_gen = ++g_dc_vcache_cur_gen;
         }
     }
+
+    if (is_static_world && idx_base != NULL && !idx_is_32bit && use_dedup) {
+        /* Fast-path NEON especializado para mundo abierto (decl0 20B / decl1 28B + stream1 CPV):
+           hornea z_gl = 2*cz - cw en la fila 2 de la matriz una vez por draw call. */
+        const uint8_t *idx_ptr = idx_base + start_vert_or_idx * 2u;
+        const int has_s1 = (stream1_base != NULL && stride1 != 0u);
+        const int has_uv0 = (stride0 >= 20u);
+        const int has_uv1_f = (stride0 >= 28u);
+        const float r2g0 = 2.0f * r2[0] - r3[0];
+        const float r2g1 = 2.0f * r2[1] - r3[1];
+        const float r2g2 = 2.0f * r2[2] - r3[2];
+        const float r2g3 = 2.0f * r2[3] - r3[3];
+#if defined(__aarch64__)
+        const float c0a[4] = { r0[0], r1[0], r2g0, r3[0] };
+        const float c1a[4] = { r0[1], r1[1], r2g1, r3[1] };
+        const float c2a[4] = { r0[2], r1[2], r2g2, r3[2] };
+        const float c3a[4] = { r0[3], r1[3], r2g3, r3[3] };
+        const float32x4_t vcol0 = vld1q_f32(c0a);
+        const float32x4_t vcol1 = vld1q_f32(c1a);
+        const float32x4_t vcol2 = vld1q_f32(c2a);
+        const float32x4_t vcol3 = vld1q_f32(c3a);
+#else
+        const float r00 = r0[0], r01 = r0[1], r02 = r0[2], r03 = r0[3];
+        const float r10 = r1[0], r11 = r1[1], r12 = r1[2], r13 = r1[3];
+        const float r30 = r3[0], r31 = r3[1], r32 = r3[2], r33 = r3[3];
+#endif
+        Mc2Vertex *verts = f->verts;
+        uint32_t *indices = f->indices;
+        uint32_t vcnt = f->vert_count;
+        uint32_t icnt = f->idx_count;
+        for (uint32_t i = 0; i < n_indices; i++) {
+            uint16_t v16;
+            memcpy(&v16, idx_ptr + i * 2u, 2);
+            uint32_t v_idx = (uint32_t)((int32_t)v16 + base_vertex_idx);
+            uint32_t slot = v_idx & (DC_VCACHE_SIZE - 1u);
+            uint32_t out_vi;
+            if (g_dc_vcache_gen[slot] == dc_gen && g_dc_vcache_key[slot] == v_idx) {
+                out_vi = g_dc_vcache_out[slot];
+            } else {
+                out_vi = vcnt++;
+                Mc2Vertex *ov = &verts[out_vi];
+                const uint8_t *v0p = stream0_base + v_idx * stride0;
+                float px, py, pz;
+                memcpy(&px, v0p + 0, 4);
+                memcpy(&py, v0p + 4, 4);
+                memcpy(&pz, v0p + 8, 4);
+#if defined(__aarch64__)
+                float32x4_t clip = vfmaq_n_f32(vfmaq_n_f32(vfmaq_n_f32(vcol3, vcol2, pz), vcol1, py), vcol0, px);
+                vst1q_f32(&ov->x, clip);
+#else
+                ov->x = px * r00 + py * r01 + pz * r02 + r03;
+                ov->y = px * r10 + py * r11 + pz * r12 + r13;
+                ov->z = px * r2g0 + py * r2g1 + pz * r2g2 + r2g3;
+                ov->w = px * r30 + py * r31 + pz * r32 + r33;
+#endif
+                uint32_t dif = 0xFFFFFFFFu;
+                if (has_s1) {
+                    memcpy(&dif, stream1_base + v_idx * stride1, 4);
+                }
+                apply_stage0_plan(ov, dif, has_s1, &sp);
+                float u0 = 0.0f, v0 = 0.0f;
+                if (has_uv0) {
+                    memcpy(&u0, v0p + 12, 4);
+                    memcpy(&v0, v0p + 16, 4);
+                }
+                ov->u = u0;
+                ov->v = v0;
+                if (has_uv1_f) {
+                    float uu1, vv1;
+                    memcpy(&uu1, v0p + 20, 4);
+                    memcpy(&vv1, v0p + 24, 4);
+                    ov->u1 = uu1;
+                    ov->v1 = vv1;
+                } else {
+                    ov->u1 = u0;
+                    ov->v1 = v0;
+                }
+                g_dc_vcache_gen[slot] = dc_gen;
+                g_dc_vcache_key[slot] = v_idx;
+                g_dc_vcache_out[slot] = out_vi;
+            }
+            indices[icnt++] = out_vi;
+        }
+        f->vert_count = vcnt;
+        f->idx_count = icnt;
+    } else if (is_decl4_fast && idx_base != NULL && !idx_is_32bit && use_dedup) {
+        /* Fast-path NEON para decl4 (32B: pos(0), norm(12), uv0(24)) sin TCI:
+           precompone M16 * WVP_GL y extrae la matriz 3x3 de normales una vez por draw call. */
+        const uint8_t *idx_ptr = idx_base + start_vert_or_idx * 2u;
+        float wr[4][4];
+        wr[0][0] = r0[0]; wr[0][1] = r0[1]; wr[0][2] = r0[2]; wr[0][3] = r0[3];
+        wr[1][0] = r1[0]; wr[1][1] = r1[1]; wr[1][2] = r1[2]; wr[1][3] = r1[3];
+        wr[2][0] = 2.0f * r2[0] - r3[0]; wr[2][1] = 2.0f * r2[1] - r3[1];
+        wr[2][2] = 2.0f * r2[2] - r3[2]; wr[2][3] = 2.0f * r2[3] - r3[3];
+        wr[3][0] = r3[0]; wr[3][1] = r3[1]; wr[3][2] = r3[2]; wr[3][3] = r3[3];
+
+        float pr[4][4];
+        float nm[9];
+        if (g_cur_vshader != 0) {
+            const float *m0 = g_vs_const[16];
+            const float *m1 = g_vs_const[17];
+            const float *m2 = g_vs_const[18];
+            for (int a = 0; a < 4; a++) {
+                pr[a][0] = wr[a][0] * m0[0] + wr[a][1] * m1[0] + wr[a][2] * m2[0];
+                pr[a][1] = wr[a][0] * m0[1] + wr[a][1] * m1[1] + wr[a][2] * m2[1];
+                pr[a][2] = wr[a][0] * m0[2] + wr[a][1] * m1[2] + wr[a][2] * m2[2];
+                pr[a][3] = wr[a][0] * m0[3] + wr[a][1] * m1[3] + wr[a][2] * m2[3] + wr[a][3];
+            }
+            nm[0] = m0[0]; nm[1] = m0[1]; nm[2] = m0[2];
+            nm[3] = m1[0]; nm[4] = m1[1]; nm[5] = m1[2];
+            nm[6] = m2[0]; nm[7] = m2[1]; nm[8] = m2[2];
+        } else {
+            memcpy(pr, wr, sizeof(pr));
+            nm[0] = g_mat_world[0]; nm[1] = g_mat_world[4]; nm[2] = g_mat_world[8];
+            nm[3] = g_mat_world[1]; nm[4] = g_mat_world[5]; nm[5] = g_mat_world[9];
+            nm[6] = g_mat_world[2]; nm[7] = g_mat_world[6]; nm[8] = g_mat_world[10];
+        }
+#if defined(__aarch64__)
+        const float c0a[4] = { pr[0][0], pr[1][0], pr[2][0], pr[3][0] };
+        const float c1a[4] = { pr[0][1], pr[1][1], pr[2][1], pr[3][1] };
+        const float c2a[4] = { pr[0][2], pr[1][2], pr[2][2], pr[3][2] };
+        const float c3a[4] = { pr[0][3], pr[1][3], pr[2][3], pr[3][3] };
+        const float32x4_t vcol0 = vld1q_f32(c0a);
+        const float32x4_t vcol1 = vld1q_f32(c1a);
+        const float32x4_t vcol2 = vld1q_f32(c2a);
+        const float32x4_t vcol3 = vld1q_f32(c3a);
+#endif
+        const float nm0 = nm[0], nm1 = nm[1], nm2 = nm[2];
+        const float nm3 = nm[3], nm4 = nm[4], nm5 = nm[5];
+        const float nm6 = nm[6], nm7 = nm[7], nm8 = nm[8];
+        Mc2Vertex *verts = f->verts;
+        uint32_t *indices = f->indices;
+        uint32_t vcnt = f->vert_count;
+        uint32_t icnt = f->idx_count;
+        for (uint32_t i = 0; i < n_indices; i++) {
+            uint16_t v16;
+            memcpy(&v16, idx_ptr + i * 2u, 2);
+            uint32_t v_idx = (uint32_t)((int32_t)v16 + base_vertex_idx);
+            uint32_t slot = v_idx & (DC_VCACHE_SIZE - 1u);
+            uint32_t out_vi;
+            if (g_dc_vcache_gen[slot] == dc_gen && g_dc_vcache_key[slot] == v_idx) {
+                out_vi = g_dc_vcache_out[slot];
+            } else {
+                out_vi = vcnt++;
+                Mc2Vertex *ov = &verts[out_vi];
+                const uint8_t *v0p = stream0_base + v_idx * stride0;
+                float px, py, pz, nx, ny, nz, u0, v0;
+                memcpy(&px, v0p + 0, 4);
+                memcpy(&py, v0p + 4, 4);
+                memcpy(&pz, v0p + 8, 4);
+                memcpy(&nx, v0p + 12, 4);
+                memcpy(&ny, v0p + 16, 4);
+                memcpy(&nz, v0p + 20, 4);
+                memcpy(&u0, v0p + 24, 4);
+                memcpy(&v0, v0p + 28, 4);
+#if defined(__aarch64__)
+                float32x4_t clip = vfmaq_n_f32(vfmaq_n_f32(vfmaq_n_f32(vcol3, vcol2, pz), vcol1, py), vcol0, px);
+                vst1q_f32(&ov->x, clip);
+#else
+                ov->x = px * pr[0][0] + py * pr[0][1] + pz * pr[0][2] + pr[0][3];
+                ov->y = px * pr[1][0] + py * pr[1][1] + pz * pr[1][2] + pr[1][3];
+                ov->z = px * pr[2][0] + py * pr[2][1] + pz * pr[2][2] + pr[2][3];
+                ov->w = px * pr[3][0] + py * pr[3][1] + pz * pr[3][2] + pr[3][3];
+#endif
+                uint32_t dif = lp.bypass_white
+                    ? 0xFFFFFFFFu
+                    : compute_mc2_lighting_fast(&lp,
+                        nx * nm0 + ny * nm1 + nz * nm2,
+                        nx * nm3 + ny * nm4 + nz * nm5,
+                        nx * nm6 + ny * nm7 + nz * nm8);
+                apply_stage0_plan(ov, dif, 0, &sp);
+                ov->u = u0;
+                ov->v = v0;
+                ov->u1 = u0;
+                ov->v1 = v0;
+                g_dc_vcache_gen[slot] = dc_gen;
+                g_dc_vcache_key[slot] = v_idx;
+                g_dc_vcache_out[slot] = out_vi;
+            }
+            indices[icnt++] = out_vi;
+        }
+        f->vert_count = vcnt;
+        f->idx_count = icnt;
+    } else {
+        for (uint32_t i = 0; i < n_indices; i++) {
+            uint32_t v_idx = 0;
+            if (idx_base) {
+                uint32_t raw_i = start_vert_or_idx + i;
+                if (idx_is_32bit) {
+                    uint32_t v32 = 0;
+                    memcpy(&v32, idx_base + raw_i * 4u, 4);
+                    v_idx = (uint32_t)((int32_t)v32 + base_vertex_idx);
+                } else {
+                    uint16_t v16 = 0;
+                    memcpy(&v16, idx_base + raw_i * 2u, 2);
+                    v_idx = (uint32_t)((int32_t)v16 + base_vertex_idx);
+                }
+            } else {
+                v_idx = start_vert_or_idx + i;
+            }
+
+            const uint8_t *v0_ptr = stream0_base + v_idx * stride0;
+            const uint8_t *v1_ptr = (stream1_base && stride1) ? (stream1_base + v_idx * stride1) : NULL;
+            uint32_t out_vi;
+            if (use_dedup) {
+                uint32_t slot = v_idx & (DC_VCACHE_SIZE - 1u);
+                if (g_dc_vcache_gen[slot] == dc_gen && g_dc_vcache_key[slot] == v_idx) {
+                    out_vi = g_dc_vcache_out[slot];
+                } else {
+                    out_vi = f->vert_count++;
+                    extract_one_vertex(&f->verts[out_vi], v0_ptr, v1_ptr, stride0, r0, r1, r2, r3,
+                                       &sp, &lp, decl2, decl3, decl4);
+                    g_dc_vcache_gen[slot] = dc_gen;
+                    g_dc_vcache_key[slot] = v_idx;
+                    g_dc_vcache_out[slot] = out_vi;
+                }
+            } else {
+                out_vi = f->vert_count++;
+                extract_one_vertex(&f->verts[out_vi], v0_ptr, v1_ptr, stride0, r0, r1, r2, r3,
+                                   &sp, &lp, decl2, decl3, decl4);
+            }
+            f->indices[f->idx_count++] = out_vi;
+            if (g_fdump_req == 2 && i == 0) {
+                uint32_t dif0 = 0xFFFFFFFFu;
+                if (!g_use_vdecl && (g_cur_fvf & 0x40u)) {
+                    uint32_t off = ((g_cur_fvf & 0x0Eu) == 0x04u) ? 16u : ((g_cur_fvf & 0x10u) ? 24u : 12u);
+                    memcpy(&dif0, v0_ptr + off, 4);
+                } else if (v1_ptr) {
+                    memcpy(&dif0, v1_ptr, 4);
+                }
+                first_dif = dif0;
+            }
+        }
+    }
+    } /* !use_hw_vtx */
     if (g_fdump_req == 2) {
         fdbg_note(f->batch_count, first_dif, &f->verts[f->vert_count - n_indices], n_indices);
     }
@@ -3768,6 +5715,44 @@ static void record_draw_call(uint32_t prim_type, uint32_t prim_count,
         b->vp_w = g_vp_w;
         b->vp_h = g_vp_h;
     }
+    if (use_hw_vtx) {
+        b->hw_vtx = 1u;
+        b->hw_has_cpv = hw_cpv_mode;
+        b->hw_vb0_stride = (uint16_t)stride0;
+        b->hw_vb0_va = hw_vb0_va;
+        b->hw_vb0_ptr = hw_vb0_ptr;
+        b->hw_vb0_size = hw_vb0_size;
+        b->hw_vb0_ver = hw_vb0_ver;
+        b->hw_vb0_off = hw_vb0_off;
+        b->hw_vb1_va = hw_vb1_va;
+        b->hw_vb1_ptr = hw_vb1_ptr;
+        b->hw_vb1_size = hw_vb1_size;
+        b->hw_vb1_ver = hw_vb1_ver;
+        b->hw_vb1_off = hw_vb1_off;
+        b->hw_ib_va = hw_ib_va;
+        b->hw_ib_ptr = hw_ib_ptr;
+        b->hw_ib_size = hw_ib_size;
+        b->hw_ib_ver = hw_ib_ver;
+        b->hw_wvp[0] = r0[0]; b->hw_wvp[1] = r0[1]; b->hw_wvp[2] = r0[2]; b->hw_wvp[3] = r0[3];
+        b->hw_wvp[4] = r1[0]; b->hw_wvp[5] = r1[1]; b->hw_wvp[6] = r1[2]; b->hw_wvp[7] = r1[3];
+        b->hw_wvp[8] = 2.0f * r2[0] - r3[0];
+        b->hw_wvp[9] = 2.0f * r2[1] - r3[1];
+        b->hw_wvp[10] = 2.0f * r2[2] - r3[2];
+        b->hw_wvp[11] = 2.0f * r2[3] - r3[3];
+        b->hw_wvp[12] = r3[0]; b->hw_wvp[13] = r3[1]; b->hw_wvp[14] = r3[2]; b->hw_wvp[15] = r3[3];
+    }
+
+    /* Fusionar batches adyacentes de TRIANGLELIST/LINELIST con estado identico:
+       reduce glDrawElements sin alterar el orden de triangulos ni un solo pixel. */
+    if (g_fdump_req != 2 && (prim_type == 4u || prim_type == 2u) && f->batch_count >= 2u) {
+        Mc2DrawBatch *prev = &f->batches[f->batch_count - 2u];
+        if (!prev->is_clear &&
+            prev->first_idx + prev->idx_count == b->first_idx &&
+            batches_same_state(prev, b)) {
+            prev->idx_count += b->idx_count;
+            f->batch_count--;
+        }
+    }
 }
 
 /* ================================================================
@@ -3865,6 +5850,15 @@ int mc2_pc_get_dev_w(void) {
 
 int mc2_pc_get_dev_h(void) {
     return (g_dev_h > 1.0f) ? (int)g_dev_h : 720;
+}
+
+/* 0 = sin pacing interno (el render loop de Android controla el ritmo) */
+static int g_target_fps = 60;
+
+void mc2_pc_set_target_fps(int fps) {
+    if (fps < 0) fps = 0;
+    if (fps > 1000) fps = 1000;
+    g_target_fps = fps;
 }
 
 void mc2_pc_set_mouse_state(int x, int y, int dx, int dy, int left_down, int msg_type) {
@@ -4079,18 +6073,37 @@ static void dispatch_d3ddev9_method(uint32_t idx) {
         flush_deferred_com_frees();
         mc2_frame_swap_unlock();
         mc2_streams_pump();
+        mc2_pc_apply_cheats_tick();
+#if !defined(MC2_RELEASE) || !MC2_RELEASE
         if (g_frame_count == 1 || (g_frame_count % 60) == 0) {
-            PC_LOGI("[D3D9] Present() frame #%u (draw_calls=%u, batches=%u, verts=%u)",
-                    g_frame_count, g_draw_calls,
-                    g_render_frames[g_read_frame_idx].batch_count,
-                    g_render_frames[g_read_frame_idx].vert_count);
+            const Mc2RenderFrame *rf_log = &g_render_frames[g_read_frame_idx];
+            uint32_t hw_b = 0, hw_i = 0;
+            for (uint32_t bi = 0; bi < rf_log->batch_count; bi++) {
+                if (rf_log->batches[bi].hw_vtx) {
+                    hw_b++;
+                    hw_i += rf_log->batches[bi].idx_count;
+                }
+            }
+            PC_LOGI("[D3D9] Present() frame #%u (draw_calls=%u, batches=%u [hw=%u idx=%u en=%d], cpu_verts=%u | fvf=%u d4=%u d23=%u str=%u idx=%u sp=%u s1=%u ptr=%u)",
+                    g_frame_count, g_draw_calls, rf_log->batch_count, hw_b, hw_i, g_hw_vtx_enabled, rf_log->vert_count,
+                    g_hw_dbg[0], g_hw_dbg[1], g_hw_dbg[2], g_hw_dbg[3], g_hw_dbg[4], g_hw_dbg[5], g_hw_dbg[6], g_hw_dbg[7]);
         }
-        /* Drift-free 60.0 FPS frame rate pacing (16.666 ms / frame) */
+#endif
+        memset(g_hw_dbg, 0, sizeof(g_hw_dbg));
+        /* Pacing configurable: el runtime fija el objetivo con mc2_pc_set_target_fps().
+           0 = sin pacing (el render loop de Android hace el suyo con su propio cap). */
         {
             static struct timespec s_next_tp = {0, 0};
             struct timespec now_tp;
             clock_gettime(CLOCK_MONOTONIC, &now_tp);
-            const int64_t target_ns = 16666667LL; /* 60.0 FPS */
+            int fps = g_target_fps;
+            if (fps <= 0) {
+                s_next_tp.tv_sec = 0;
+                s_next_tp.tv_nsec = 0;
+                break;
+            }
+            if (fps > 1000) fps = 1000;
+            const int64_t target_ns = 1000000000LL / (int64_t)fps;
             if (s_next_tp.tv_sec == 0 && s_next_tp.tv_nsec == 0) {
                 s_next_tp = now_tp;
             }
@@ -4252,10 +6265,13 @@ static void dispatch_d3ddev9_method(uint32_t idx) {
         if (a2) {
             if (a1 == 2u) {
                 memcpy(g_mat_view, guest_ptr(a2), 64);
+                g_wvp_dirty = 1;
             } else if (a1 == 3u) {
                 memcpy(g_mat_proj, guest_ptr(a2), 64);
+                g_wvp_dirty = 1;
             } else if (a1 == 256u || a1 == 0u) {
                 memcpy(g_mat_world, guest_ptr(a2), 64);
+                g_wvp_dirty = 1;
             } else if (a1 >= 16u && a1 < 24u) {
                 memcpy(g_mat_tex[a1 - 16u], guest_ptr(a2), 64);
             }
@@ -4277,15 +6293,18 @@ static void dispatch_d3ddev9_method(uint32_t idx) {
             if (a1 == 2u) {
                 mat4_mul_d3d(tmp, g_mat_view, m);
                 memcpy(g_mat_view, tmp, 64);
+                g_wvp_dirty = 1;
             } else if (a1 == 3u) {
                 mat4_mul_d3d(tmp, g_mat_proj, m);
                 memcpy(g_mat_proj, tmp, 64);
+                g_wvp_dirty = 1;
             } else if (a1 >= 16u && a1 < 24u) {
                 mat4_mul_d3d(tmp, g_mat_tex[a1 - 16u], m);
                 memcpy(g_mat_tex[a1 - 16u], tmp, 64);
             } else if (a1 == 256u || a1 == 0u) {
                 mat4_mul_d3d(tmp, g_mat_world, m);
                 memcpy(g_mat_world, tmp, 64);
+                g_wvp_dirty = 1;
             }
             g_vs_has_c4_wvp = 0;
         }
@@ -4621,8 +6640,13 @@ static void dispatch_d3dtex9_method(uint32_t idx) {
             uint32_t pitch = calc_d3d_pitch(fmt, w);
             uint32_t bits_va = 0;
             if (a1 == 0) {
+                uint32_t flags = guest_read32(g_esp + 20);
+                uint32_t slot = guest_read32(self + 0x20);
+                int is_ro = (flags & 0x10u) != 0; /* D3DLOCK_READONLY */
                 bits_va = guest_read32(self + 0x0C);
-                guest_write32(self + 0x24, guest_read32(self + 0x24) + 1u);
+                if (slot > 0 && slot <= MC2_MAX_HOST_TEX && g_host_tex[slot - 1u].obj_va == self) {
+                    g_host_tex[slot - 1u].readonly_lock = is_ro ? 1u : 0u;
+                }
             } else {
                 if (!g_mip_scratch_va) {
                     g_mip_scratch_va = pc_guest_alloc(4u * 1024u * 1024u, 1);
@@ -4635,7 +6659,15 @@ static void dispatch_d3dtex9_method(uint32_t idx) {
         break;
     case 20: /* UnlockRect(this, Level) */
         if (self && a1 == 0) {
-            guest_write32(self + 0x24, guest_read32(self + 0x24) + 1u);
+            uint32_t slot = guest_read32(self + 0x20);
+            int was_ro = 0;
+            if (slot > 0 && slot <= MC2_MAX_HOST_TEX && g_host_tex[slot - 1u].obj_va == self) {
+                was_ro = g_host_tex[slot - 1u].readonly_lock ? 1 : 0;
+                g_host_tex[slot - 1u].readonly_lock = 0;
+            }
+            if (!was_ro) {
+                guest_write32(self + 0x24, guest_read32(self + 0x24) + 1u);
+            }
         }
         break;
     default:
@@ -4785,7 +6817,26 @@ static void dispatch_d3dbuf9_method(uint32_t idx) {
     case 11: /* Lock(this, OffsetToLock, SizeToLock, ppbData, Flags) */
         if (a3 && self) {
             uint32_t data_va = guest_read32(self + 0x0C);
+            uint32_t flags = guest_read32(g_esp + 20);
+            int is_ro = (flags & 0x10u) != 0; /* D3DLOCK_READONLY */
+            guest_write32(self + 0x28, is_ro ? 1u : 0u);
+            if (!is_ro) {
+                uint32_t ser = g_next_buf_serial++;
+                if (ser == 0u) ser = g_next_buf_serial++;
+                guest_write32(self + 0x24, ser);
+            }
             guest_write32(a3, data_va + a1);
+        }
+        break;
+    case 12: /* Unlock(this) */
+        if (self) {
+            uint32_t was_ro = guest_read32(self + 0x28);
+            guest_write32(self + 0x28, 0u);
+            if (!was_ro) {
+                uint32_t ser = g_next_buf_serial++;
+                if (ser == 0u) ser = g_next_buf_serial++;
+                guest_write32(self + 0x24, ser);
+            }
         }
         break;
     case 13: /* GetDesc(this, pDesc) */
@@ -5260,20 +7311,25 @@ static void parse_riff_wave(Mc2AudioVoice *voc, const uint8_t *data, uint32_t le
                 memcpy(&chans, data + off + 2, 2);
                 memcpy(&srate, data + off + 4, 4);
                 memcpy(&bits, data + off + 14, 2);
-                voc->channels = (int)chans;
-                voc->sample_rate = srate;
-                voc->bits = (int)bits;
+                voc->channels = (chans == 1 || chans == 2) ? (int)chans : 1;
+                voc->sample_rate = (srate >= 4000u && srate <= 192000u) ? srate : 22050u;
+                voc->bits = (bits == 8 || bits == 16) ? (int)bits : 16;
             } else if (memcmp(chunk_id, "data", 4) == 0) {
+                uint32_t avail = (off < len) ? (len - off) : 0u;
+                uint32_t dbytes = (chunk_size <= avail) ? chunk_size : avail;
+                uint32_t ch = (voc->channels == 1 || voc->channels == 2) ? (uint32_t)voc->channels : 1u;
                 if (voc->bits == 16) {
                     voc->pcm16 = (const int16_t *)(data + off);
-                    voc->pcm_frames = chunk_size / (uint32_t)(voc->channels * 2);
+                    voc->pcm_frames = dbytes / (ch * 2u);
                 } else if (voc->bits == 8) {
                     voc->pcm8 = data + off;
-                    voc->pcm_frames = chunk_size / (uint32_t)voc->channels;
+                    voc->pcm_frames = dbytes / ch;
                 }
                 break;
             }
-            off += (chunk_size + 1u) & ~1u;
+            uint32_t step = (chunk_size + 1u) & ~1u;
+            if (step < chunk_size || step > len - off) break;
+            off += step;
         }
     } else {
         voc->pcm16 = (const int16_t *)data;
@@ -6920,6 +8976,9 @@ static void dispatch_pe_import(int idx) {
     } else if (strcmp(fn, "GlobalAlloc") == 0) {
         /* GlobalAlloc(uFlags, dwBytes) */
         ret_val = pc_guest_alloc(a1, 1);
+    } else if (strcmp(fn, "GlobalFree") == 0 || strcmp(fn, "LocalFree") == 0) {
+        if (a0) pc_guest_free(a0);
+        ret_val = 0;
     } else if (strcmp(fn, "VirtualAlloc") == 0) {
         /* VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect) */
         if (a0 != 0 && a0 >= GUEST_HEAP_START && a0 + a1 <= GUEST_HEAP_END) {
@@ -6928,6 +8987,18 @@ static void dispatch_pe_import(int idx) {
             ret_val = pc_guest_alloc(a1, 1);
         }
     } else if (strcmp(fn, "VirtualFree") == 0) {
+        /* VirtualFree(lpAddress, dwSize, dwFreeType) */
+        if (a0 >= GUEST_HEAP_START + 16u && a0 < GUEST_HEAP_END) {
+            if (a2 & 0x8000u) { /* MEM_RELEASE */
+                pc_guest_free(a0);
+            } else if ((a2 & 0x4000u) && a1 >= 4096u && a0 + a1 <= GUEST_HEAP_END) { /* MEM_DECOMMIT */
+#if !defined(_WIN32)
+                uintptr_t p0 = ((uintptr_t)(g_guest_base + a0) + 4095u) & ~(uintptr_t)4095u;
+                uintptr_t p1 = ((uintptr_t)(g_guest_base + a0 + a1)) & ~(uintptr_t)4095u;
+                if (p1 > p0) madvise((void *)p0, (size_t)(p1 - p0), MADV_DONTNEED);
+#endif
+            }
+        }
         ret_val = 1;
     } else if (strcmp(fn, "VirtualProtect") == 0) {
         if (a3) guest_write32(a3, 0x40);
@@ -7169,6 +9240,26 @@ static void dispatch_pe_import(int idx) {
             const char *msg = (const char *)guest_ptr(a0);
             size_t len = strlen(msg);
             while (len > 0 && (msg[len - 1] == '\n' || msg[len - 1] == '\r')) len--;
+            /* Emit real wall-clock load timing deltas without 32-bit rdtsc wrap. */
+            static uint64_t s_load_t0_ms = 0u;
+            static long long s_load_opens0 = 0;
+            static char s_load_tag[64] = "";
+            if (len >= 14 && strncmp(msg, "Start loading ", 14) == 0) {
+                size_t tl = len - 14;
+                if (tl >= sizeof(s_load_tag)) tl = sizeof(s_load_tag) - 1;
+                memcpy(s_load_tag, msg + 14, tl);
+                s_load_tag[tl] = '\0';
+                s_load_t0_ms = session_wall_ms();
+                s_load_opens0 = g_data_fd_total_opens;
+                pc_event_logf("[LOAD] start '%s' opens=%lld", s_load_tag, s_load_opens0);
+            } else if (len >= 13 && strncmp(msg, "Done loading ", 13) == 0 && s_load_t0_ms != 0u) {
+                uint64_t elapsed = session_wall_ms() - s_load_t0_ms;
+                long long dopens = g_data_fd_total_opens - s_load_opens0;
+                pc_event_logf("[LOAD] done '%.*s' wall=%llums delta_opens=%lld",
+                              (int)(len - 13), msg + 13, (unsigned long long)elapsed, dopens);
+                s_load_t0_ms = 0u;
+                g_session_flush_req = 1;
+            }
             PC_LOGI("[GAME LOG] %.*s", (int)len, msg);
             mc2_diag_record(diag_game_severity(msg, len), "%.*s",
                             (int)(len > 190 ? 190 : len), msg);
@@ -7194,9 +9285,19 @@ static void dispatch_pe_import(int idx) {
            grabable de datos (Midnight Club II/userdata/) sobre SAF para que los
            guardados nuevos o actualizados no queden tapados por el SAF original. */
         int is_userdata = (strstr(host_path, "/userdata/") != NULL);
+        int create_new_exists = 0;
         FILE *fp = NULL;
         if (write_access) {
-            fp = fopen(host_path, mode);
+            if (a4 == 1) { /* CREATE_NEW: fallar si el archivo ya existe */
+                FILE *probe = fopen(host_path, "rb");
+                if (probe) {
+                    fclose(probe);
+                    create_new_exists = 1;
+                }
+            }
+            if (!create_new_exists) {
+                fp = fopen(host_path, mode);
+            }
         } else if (is_userdata) {
             fp = fopen(host_path, mode);
             if (!fp) fp = open_registered_data(host_path, mode);
@@ -7220,7 +9321,7 @@ static void dispatch_pe_import(int idx) {
                 strncpy(host_path, alt_path, sizeof(host_path) - 1);
             }
         }
-        if (!fp && write_access) {
+        if (!fp && write_access && !create_new_exists) {
             fp = fopen(host_path, "wb+");
         }
         if (!fp && !write_access && strstr(gpath, "psx2icon") != NULL) {
@@ -7240,7 +9341,7 @@ static void dispatch_pe_import(int idx) {
                     gpath, host_path, ret_val, write_access, a4);
         } else {
             ret_val = 0xFFFFFFFFu; /* INVALID_HANDLE_VALUE */
-            g_last_error = 2;      /* ERROR_FILE_NOT_FOUND */
+            g_last_error = create_new_exists ? 80u : 2u; /* ERROR_FILE_EXISTS / ERROR_FILE_NOT_FOUND */
             /* Los .red/.cfg de userdata los CREA el juego al jugar: no son
                datos ausentes. Se clasifican por PortDebug y no se inundan
                como [FILE MISS], que queda reservado para datos reales. */
@@ -7338,10 +9439,28 @@ static void dispatch_pe_import(int idx) {
             ret_val = 0xFFFFFFFFu;
             g_last_error = 6;
         }
-    } else if (strcmp(fn, "FlushFileBuffers") == 0 || strcmp(fn, "SetEndOfFile") == 0) {
+    } else if (strcmp(fn, "FlushFileBuffers") == 0) {
         GuestFileSlot *s = get_file_slot(a0);
         if (s && s->fp) fflush(s->fp);
         ret_val = 1;
+    } else if (strcmp(fn, "SetEndOfFile") == 0) {
+        GuestFileSlot *s = get_file_slot(a0);
+        if (s && s->fp) {
+            fflush(s->fp);
+            long pos = ftell(s->fp);
+            if (pos >= 0) {
+#if defined(_WIN32)
+                ret_val = (_chsize_s(_fileno(s->fp), (int64_t)pos) == 0) ? 1u : 0u;
+#else
+                ret_val = (ftruncate(fileno(s->fp), (off_t)pos) == 0) ? 1u : 0u;
+#endif
+            } else {
+                ret_val = 0;
+            }
+        } else {
+            ret_val = 0;
+            g_last_error = 6; /* ERROR_INVALID_HANDLE */
+        }
     } else if (strcmp(fn, "CloseHandle") == 0) {
         GuestFileSlot *s = get_file_slot(a0);
         if (s) {
@@ -7744,22 +9863,29 @@ static void dispatch_pe_import(int idx) {
             alloc_voice(&h);
             ret_val = h;
         } else if (strcmp(fn, "_AIL_init_sample@4") == 0) {
+            audio_lock();
             Mc2AudioVoice *v = find_voice(a0);
             if (v) { v->cursor_frames = 0; v->cursor_pos = 0.0; v->status = SMP_STOPPED; }
+            audio_unlock();
             ret_val = 1;
         } else if (strcmp(fn, "_AIL_set_sample_address@12") == 0) {
+            audio_lock();
             Mc2AudioVoice *v = find_voice(a0);
             if (v && a1 && a2) { parse_riff_wave(v, guest_ptr(a1), a2); }
+            audio_unlock();
             ret_val = 1;
         } else if (strcmp(fn, "_AIL_set_sample_type@12") == 0) {
+            audio_lock();
             Mc2AudioVoice *v = find_voice(a0);
             if (v) {
                 v->channels = (a1 >= 2) ? 2 : 1;
                 v->bits = (a1 & 1) ? 16 : 8;
             }
+            audio_unlock();
             ret_val = 1;
         } else if (strcmp(fn, "_AIL_set_sample_loop_block@12") == 0 ||
                    strcmp(fn, "_AIL_set_3D_sample_loop_block@12") == 0) {
+            audio_lock();
             Mc2AudioVoice *v = find_voice(a0);
             if (v) {
                 uint32_t bps = (uint32_t)(v->channels * (v->bits / 8));
@@ -7779,12 +9905,14 @@ static void dispatch_pe_import(int idx) {
                 }
                 v->loop_count = 0;
             }
+            audio_unlock();
             ret_val = 1;
         } else if (strcmp(fn, "_AIL_set_3D_sample_distances@12") == 0 ||
                    strcmp(fn, "_AIL_set_3D_position@16") == 0 ||
                    strcmp(fn, "_AIL_set_3D_rolloff_factor@8") == 0) {
             ret_val = 1;
         } else if (strcmp(fn, "_AIL_set_3D_sample_info@8") == 0) {
+            audio_lock();
             Mc2AudioVoice *v = find_voice(a0);
             if (v && a1) {
                 uint32_t fmt = guest_read32(a1 + 0);
@@ -7798,9 +9926,11 @@ static void dispatch_pe_import(int idx) {
                     if (data_len >= 44 && memcmp(pdata, "RIFF", 4) == 0) {
                         parse_riff_wave(v, pdata, data_len);
                     } else {
-                        v->channels = chans ? (int)chans : ((fmt >= 2u) ? 2 : 1);
-                        v->bits = bits ? (int)bits : ((fmt & 1u) ? 16 : 8);
-                        v->sample_rate = rate ? rate : 22050u;
+                        int c = chans ? (int)chans : ((fmt >= 2u) ? 2 : 1);
+                        int b = bits ? (int)bits : ((fmt & 1u) ? 16 : 8);
+                        v->channels = (c == 2) ? 2 : 1;
+                        v->bits = (b == 8) ? 8 : 16;
+                        v->sample_rate = (rate >= 4000u && rate <= 192000u) ? rate : 22050u;
                         uint32_t bps = (uint32_t)(v->channels * (v->bits / 8));
                         if (bps == 0) bps = 2;
                         v->pcm_frames = data_len / bps;
@@ -7816,86 +9946,119 @@ static void dispatch_pe_import(int idx) {
                     }
                 }
             }
+            audio_unlock();
             ret_val = 1;
         } else if (strcmp(fn, "_AIL_set_sample_playback_rate@8") == 0 ||
                    strcmp(fn, "_AIL_set_3D_sample_playback_rate@8") == 0) {
+            audio_lock();
             Mc2AudioVoice *v = find_voice(a0);
             if (v && a1 > 0) v->sample_rate = a1;
+            audio_unlock();
             ret_val = 1;
         } else if (strcmp(fn, "_AIL_set_sample_volume_pan@12") == 0) {
+            float vol = decode_ail_vol_arg(a1);
+            float pan = decode_ail_vol_arg(a2);
+            int found = 0;
+            audio_lock();
             Mc2AudioVoice *v = find_voice(a0);
             if (v) {
-                float vol = decode_ail_vol_arg(a1);
-                float pan = decode_ail_vol_arg(a2);
+                v->vol_l = vol * (1.0f - pan * 0.5f);
+                v->vol_r = vol * (0.5f + pan * 0.5f);
+                found = 1;
+            }
+            audio_unlock();
+            if (found) {
                 static int s_vp_log = 0;
                 if (s_vp_log < 12) {
                     PC_LOGI("[MSS32] set_sample_volume_pan(h=0x%X rawVol=0x%08X->%.3f rawPan=0x%08X->%.3f)",
                             a0, a1, vol, a2, pan);
                     s_vp_log++;
                 }
-                v->vol_l = vol * (1.0f - pan * 0.5f);
-                v->vol_r = vol * (0.5f + pan * 0.5f);
             }
             ret_val = 1;
         } else if (strcmp(fn, "_AIL_set_3D_sample_volume@8") == 0) {
+            float vol = decode_ail_vol_arg(a1);
+            int found = 0;
+            audio_lock();
             Mc2AudioVoice *v = find_voice(a0);
             if (v) {
-                float vol = decode_ail_vol_arg(a1);
+                v->vol_l = vol;
+                v->vol_r = vol;
+                found = 1;
+            }
+            audio_unlock();
+            if (found) {
                 static int s_v3_log = 0;
                 if (s_v3_log < 12) {
                     PC_LOGI("[MSS32] set_3D_sample_volume(h=0x%X rawVol=0x%08X->%.3f)", a0, a1, vol);
                     s_v3_log++;
                 }
-                v->vol_l = vol;
-                v->vol_r = vol;
             }
             ret_val = 1;
         } else if (strcmp(fn, "_AIL_set_sample_loop_count@8") == 0 ||
                    strcmp(fn, "_AIL_set_3D_sample_loop_count@8") == 0) {
+            audio_lock();
             Mc2AudioVoice *v = find_voice(a0);
             if (v) v->loop_count = (int)a1;
+            audio_unlock();
             ret_val = 1;
         } else if (strcmp(fn, "_AIL_start_sample@4") == 0 ||
                    strcmp(fn, "_AIL_start_3D_sample@4") == 0) {
+            Mc2AudioVoice snap;
+            int found = 0;
+            audio_lock();
             Mc2AudioVoice *v = find_voice(a0);
             if (v) {
                 v->cursor_frames = 0;
                 v->cursor_pos = 0.0;
                 v->status = SMP_PLAYING;
+                snap = *v;
+                found = 1;
+            }
+            audio_unlock();
+            if (found) {
                 int is_3d = (strstr(fn, "3D") != NULL);
                 static int s_st2d_log = 0;
                 static int s_st3d_log = 0;
                 if (is_3d && s_st3d_log < 20) {
                     PC_LOGI("[MSS32 3D] %s(h=0x%X) frames=%u ch=%d bits=%d rate=%u vol=(%.2f,%.2f) loop=%d[%u..%u] pcm=%p/%p",
-                            fn, a0, v->pcm_frames, v->channels, v->bits, v->sample_rate,
-                            v->vol_l, v->vol_r, v->loop_count, v->loop_start, v->loop_end, (void *)v->pcm16, (void *)v->pcm8);
+                            fn, a0, snap.pcm_frames, snap.channels, snap.bits, snap.sample_rate,
+                            snap.vol_l, snap.vol_r, snap.loop_count, snap.loop_start, snap.loop_end, (void *)snap.pcm16, (void *)snap.pcm8);
                     s_st3d_log++;
                 } else if (!is_3d && s_st2d_log < 20) {
                     PC_LOGI("[MSS32 2D] %s(h=0x%X) frames=%u ch=%d bits=%d rate=%u vol=(%.2f,%.2f) pcm=%p/%p",
-                            fn, a0, v->pcm_frames, v->channels, v->bits, v->sample_rate,
-                            v->vol_l, v->vol_r, (void *)v->pcm16, (void *)v->pcm8);
+                            fn, a0, snap.pcm_frames, snap.channels, snap.bits, snap.sample_rate,
+                            snap.vol_l, snap.vol_r, (void *)snap.pcm16, (void *)snap.pcm8);
                     s_st2d_log++;
                 }
             }
             ret_val = 1;
         } else if (strcmp(fn, "_AIL_stop_sample@4") == 0 ||
                    strcmp(fn, "_AIL_stop_3D_sample@4") == 0) {
+            audio_lock();
             Mc2AudioVoice *v = find_voice(a0);
             if (v) { v->status = SMP_STOPPED; }
+            audio_unlock();
             ret_val = 1;
         } else if (strcmp(fn, "_AIL_resume_sample@4") == 0 ||
                    strcmp(fn, "_AIL_resume_3D_sample@4") == 0) {
+            audio_lock();
             Mc2AudioVoice *v = find_voice(a0);
             if (v) { v->status = SMP_PLAYING; }
+            audio_unlock();
             ret_val = 1;
         } else if (strcmp(fn, "_AIL_sample_status@4") == 0 ||
                    strcmp(fn, "_AIL_3D_sample_status@4") == 0) {
+            audio_lock();
             Mc2AudioVoice *v = find_voice(a0);
             ret_val = v ? (uint32_t)v->status : SMP_DONE;
+            audio_unlock();
         } else if (strcmp(fn, "_AIL_release_sample_handle@4") == 0 ||
                    strcmp(fn, "_AIL_release_3D_sample_handle@4") == 0) {
+            audio_lock();
             Mc2AudioVoice *v = find_voice(a0);
             if (v) { v->in_use = 0; v->status = SMP_FREE; }
+            audio_unlock();
             ret_val = 1;
         } else if (strcmp(fn, "_AIL_open_stream@12") == 0) {
             const char *sname = a1 ? (const char *)guest_ptr(a1) : "";
@@ -9132,6 +11295,9 @@ bool mc2_pc_memory_init_buffer(const uint8_t *raw, size_t fsize) {
     memset(g_guest_base, 0, 0x01000000u);
     g_xbox_mem_offset = (ptrdiff_t)g_guest_base;
     g_heap_cursor = GUEST_HEAP_START;
+    g_com_cursor = GUEST_COM_ARENA_VA;
+    memset(g_freelists, 0, sizeof(g_freelists));
+    g_stop_requested = 0;
 
     /* Support both original PE (MZ) and synthetic XBE (XBEH) containers! */
     if (memcmp(raw, "MZ", 2) == 0) {
@@ -9233,6 +11399,13 @@ bool mc2_pc_memory_init(const char *exe_path) {
 }
 
 void mc2_pc_memory_shutdown(void) {
+    if (g_session_thread_started) {
+        g_session_thread_stop = 1;
+        pthread_join(g_session_thread, NULL);
+        g_session_thread_started = 0;
+    } else {
+        session_flush_to_disk();
+    }
     if (g_guest_base) {
 #if defined(_WIN32)
         VirtualFree(g_guest_base, 0, MEM_RELEASE);
@@ -9268,6 +11441,7 @@ int mc2_pc_run_loaded(void) {
         g_exit_jmp_valid = 0;
     }
     PC_LOGI("xbe_entry_point finished (eax=0x%08X, frames=%u)", g_eax, g_frame_count);
+    mc2_pc_flush_session_log();
     return (int)g_eax;
 }
 

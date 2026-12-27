@@ -311,7 +311,7 @@ final class LauncherDialogs {
                 .show();
     }
 
-    private static String buildSavesListing(Context c) {
+    static String buildSavesListing(Context c) {
         List<File> files = listLocalUserdata(c);
         if (files.isEmpty()) return "(sin archivos en userdata local todavía)";
         StringBuilder sb = new StringBuilder();
@@ -322,7 +322,7 @@ final class LauncherDialogs {
         return sb.toString().trim();
     }
 
-    private static String importSavesFromSaf(Context c) {
+    static String importSavesFromSaf(Context c) {
         Uri tree = GameDataManager.loadTree(c);
         if (tree == null) return "Seleccionar primero la carpeta del juego.";
         GameDataManager.ensureWritableStructure(c);
@@ -335,8 +335,11 @@ final class LauncherDialogs {
             if (!lower.startsWith("userdata/")) continue;
             String name = doc.relativePath.substring("userdata/".length());
             if (name.contains("/") || name.isEmpty()) continue;
-            if (!name.toLowerCase(Locale.US).endsWith(".sav")
-                    && !name.toLowerCase(Locale.US).endsWith(".cfg")) continue;
+            String lowerName = name.toLowerCase(Locale.US);
+            if (!lowerName.endsWith(".sav")
+                    && !lowerName.endsWith(".cfg")
+                    && !lowerName.endsWith(".map")
+                    && !lowerName.endsWith(".red")) continue;
             File outFile = new File(dstDir, name);
             try (InputStream in = c.getContentResolver().openInputStream(doc.uri);
                  OutputStream out = new FileOutputStream(outFile)) {
@@ -349,7 +352,7 @@ final class LauncherDialogs {
         }
         return copied > 0
                 ? ("Importados " + copied + " archivo(s) desde userdata de PC")
-                : "No se encontraron archivos .sav/.cfg en userdata de la carpeta PC";
+                : "No se encontraron archivos .sav/.cfg/.map/.red en userdata de la carpeta PC";
     }
 
     static String backupSavesToZip(Context c, Uri outUri) {
@@ -453,26 +456,9 @@ final class LauncherDialogs {
                 .show();
     }
 
-    private static String readRecentLogs(Context c) {
-        StringBuilder sb = new StringBuilder();
-        try {
-            Process p = new ProcessBuilder("logcat", "-d", "-t", "200", "-s", "PortDebug", "MC2PC", "MC2RT")
-                    .redirectErrorStream(true).start();
-            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
-                String line;
-                while ((line = br.readLine()) != null) {
-                    sb.append(line).append('\n');
-                }
-            }
-            p.waitFor();
-        } catch (Exception e) {
-            sb.append("No se pudo ejecutar logcat: ").append(e.getMessage()).append('\n');
-        }
-        File diag = new File(c.getExternalFilesDir(null), "mc2_diag.txt");
-        if (diag.isFile()) {
-            sb.append("\n--- Último mc2_diag.txt (").append(GameDataManager.human(diag.length())).append(") ---\n");
-        }
-        return sb.length() == 0 ? "(sin entradas recientes en logcat)" : sb.toString();
+    static String readRecentLogs(Context c) {
+        String txt = CrashReporter.readDiagnosticTail(c, 32 * 1024);
+        return (txt == null || txt.isEmpty()) ? "(sin entradas recientes en logcat)" : txt;
     }
 
     // --------------------------------------------------------- 5. Integridad

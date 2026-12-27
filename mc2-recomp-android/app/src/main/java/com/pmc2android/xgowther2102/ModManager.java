@@ -2,25 +2,31 @@ package com.pmc2android.xgowther2102;
 
 import android.content.ContentResolver;
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
+import android.provider.OpenableColumns;
 
-import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Enumeration;
 import java.util.HashMap;
-import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
+import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
+import java.util.zip.ZipFile;
+import java.util.zip.ZipOutputStream;
 
 /**
  * Gestor de Mods por Overlay (sin modificar los archivos originales) y
@@ -36,11 +42,31 @@ public final class ModManager {
     public static final String MODS_DIR = "mods";
     public static final String BACKUP_DIR = "_backup_original";
 
+    private static final int MAX_MOD_SCAN_DEPTH = 10;
+    private static final int MAX_MOD_SCAN_DOCS = 5000;
+    private static final String OVERLAY_ZIP_NAME = "mods_overlay.zip";
+    private static final String OVERLAY_SIG_NAME = "mods_cache.sig";
+
+    public static final class ModRegisterSummary {
+        public int activeCount;
+        public int mountedArchives;
+        public int loosePackedFiles;
+        public int directOverrides;
+        public String warning = "";
+    }
+
+    private static volatile ModRegisterSummary lastRegisterSummary = new ModRegisterSummary();
+
+    public static ModRegisterSummary getLastRegisterSummary() {
+        return lastRegisterSummary;
+    }
+
     private static final String[] PROJ = {
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
             DocumentsContract.Document.COLUMN_MIME_TYPE,
-            DocumentsContract.Document.COLUMN_SIZE
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED
     };
 
     private static final String[] BACKUP_CORE_FILES = {
@@ -101,8 +127,7 @@ public final class ModManager {
     // ------------------------------------------------------------- Preferencias
 
     public static List<String> getEnabledMods(Context c) {
-        String raw = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getString(KEY_ENABLED, "");
+        String raw = ProcessPrefs.getString(ProcessPrefs.load(c, PREFS), KEY_ENABLED, "");
         List<String> out = new ArrayList<>();
         if (raw == null || raw.isEmpty()) return out;
         for (String line : raw.split("\n")) {
@@ -118,9 +143,8 @@ public final class ModManager {
             if (i > 0) sb.append('\n');
             sb.append(list.get(i));
         }
-        c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .putString(KEY_ENABLED, sb.toString())
-                .apply();
+        final String encoded = sb.toString();
+        ProcessPrefs.update(c, PREFS, p -> ProcessPrefs.putString(p, KEY_ENABLED, encoded));
     }
 
     public static void setModEnabled(Context c, String modName, boolean enabled) {
@@ -147,6 +171,27 @@ public final class ModManager {
         saveEnabledMods(c, new ArrayList<>());
     }
 
+    public static String queryDisplayName(Context ctx, Uri uri) {
+        if (ctx == null || uri == null) return null;
+        try (Cursor c = ctx.getContentResolver().query(
+                uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                String n = c.getString(0);
+                if (n != null && !n.trim().isEmpty()) return n.trim();
+            }
+        } catch (Exception ignored) {
+        }
+        String last = uri.getLastPathSegment();
+        if (last != null) {
+            int slash = last.lastIndexOf('/');
+            if (slash >= 0 && slash + 1 < last.length()) last = last.substring(slash + 1);
+            int colon = last.lastIndexOf(':');
+            if (colon >= 0 && colon + 1 < last.length()) last = last.substring(colon + 1);
+            if (!last.trim().isEmpty()) return last.trim();
+        }
+        return null;
+    }
+
     public static String summary(Context c) {
         List<String> enabled = getEnabledMods(c);
         if (enabled.isEmpty()) return AppLang.t("Sin mods activos", "No active mods");
@@ -171,19 +216,34 @@ public final class ModManager {
         if (base.startsWith(".")) return true;
         return base.endsWith(".txt") || base.endsWith(".md") || base.equals("license")
                 || base.endsWith(".png") || base.endsWith(".jpg") || base.endsWith(".jpeg")
-                || base.endsWith(".ini") || base.endsWith(".conf");
+                || base.endsWith(".url") || base.equals("dxvk.conf") || base.equals("rtx.conf")
+                || base.equals("mc2hook.ini");
+    }
+
+    private static boolean isArchiveExtension(String relPath) {
+        String lower = relPath.toLowerCase(Locale.US);
+        return lower.endsWith(".dat") || lower.endsWith(".zip");
+    }
+
+    private static boolean isDirectOverridePath(String relPath) {
+        String lower = relPath.toLowerCase(Locale.US);
+        return lower.equals("streams_pc.dat")
+                || lower.startsWith("video/")
+                || lower.startsWith("audio/directmusic/")
+                || (lower.startsWith("city/") && lower.endsWith("_cpvs.dat"))
+                || (lower.startsWith("texture_x/") && lower.endsWith(".dat"));
     }
 
     private static boolean isModdableGameAsset(String relPath) {
         String lower = relPath.toLowerCase(Locale.US);
         if (isPcBinaryOrConfig(lower) || isIgnoredDocOrMeta(lower)) return false;
-        if (lower.endsWith(".dat")) return true;
+        if (lower.endsWith(".dat") || lower.endsWith(".zip")) return true;
         return lower.startsWith("city/") || lower.startsWith("texture_x/")
                 || lower.startsWith("audio/") || lower.startsWith("video/")
-                || lower.startsWith("tune/") || lower.startsWith("shader/")
-                || lower.startsWith("shader_x/") || lower.startsWith("car/")
-                || lower.startsWith("anim/") || lower.startsWith("geom/")
-                || lower.startsWith("bound/") || lower.startsWith("userdata/");
+                || lower.startsWith("tune/") || lower.startsWith("model/")
+                || lower.startsWith("geometry/") || lower.startsWith("bound/")
+                || lower.startsWith("anim/") || lower.startsWith("fonts/")
+                || lower.startsWith("userdata/");
     }
 
     // ------------------------------------------------------------- Helpers SAF
@@ -239,36 +299,45 @@ public final class ModManager {
     private static final class ModDoc {
         final String relPath;
         final long size;
+        final long lastModified;
         final Uri uri;
 
-        ModDoc(String relPath, long size, Uri uri) {
+        ModDoc(String relPath, long size, long lastModified, Uri uri) {
             this.relPath = relPath;
             this.size = size;
+            this.lastModified = lastModified;
             this.uri = uri;
         }
     }
 
-    private static void collectModDocs(ContentResolver cr, Uri tree, String parentId,
-                                       String prefix, List<ModDoc> out, int depth) {
-        if (depth > 6 || out.size() > 600) return;
+    private static boolean collectModDocs(ContentResolver cr, Uri tree, String parentId,
+                                          String prefix, List<ModDoc> out, int depth) {
+        if (depth > MAX_MOD_SCAN_DEPTH || out.size() >= MAX_MOD_SCAN_DOCS) return true;
+        boolean truncated = false;
         Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId);
         try (Cursor c = cr.query(children, PROJ, null, null, null)) {
-            if (c == null) return;
+            if (c == null) return false;
             while (c.moveToNext()) {
+                if (out.size() >= MAX_MOD_SCAN_DOCS) {
+                    truncated = true;
+                    break;
+                }
                 String id = c.getString(0);
                 String name = c.getString(1);
                 String mime = c.getString(2);
                 long size = c.isNull(3) ? 0L : c.getLong(3);
+                long mod = c.isNull(4) ? 0L : c.getLong(4);
                 if (id == null || name == null) continue;
                 String rel = prefix.isEmpty() ? name : prefix + "/" + name;
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
-                    collectModDocs(cr, tree, id, rel, out, depth + 1);
+                    if (collectModDocs(cr, tree, id, rel, out, depth + 1)) truncated = true;
                 } else {
-                    out.add(new ModDoc(rel, size, DocumentsContract.buildDocumentUriUsingTree(tree, id)));
+                    out.add(new ModDoc(rel, size, mod, DocumentsContract.buildDocumentUriUsingTree(tree, id)));
                 }
             }
         } catch (Exception ignored) {
         }
+        return truncated;
     }
 
     // ------------------------------------------------------------- Escaneo de Mods
@@ -292,11 +361,30 @@ public final class ModManager {
                 String id = cur.getString(0);
                 String name = cur.getString(1);
                 String mime = cur.getString(2);
+                long size = cur.isNull(3) ? 0L : cur.getLong(3);
                 if (id == null || name == null) continue;
-                if (!DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) continue;
+
+                boolean isDir = DocumentsContract.Document.MIME_TYPE_DIR.equals(mime);
+                if (!isDir) {
+                    // Support loose mods/*.dat and mods/*.zip directly if valid MC2 archive
+                    if (!isArchiveExtension(name)) continue;
+                    Uri docUri = DocumentsContract.buildDocumentUriUsingTree(tree, id);
+                    boolean validArchive = GameDataManager.isValidMc2ArchiveUri(c, docUri, size);
+                    Status st = validArchive ? Status.COMPATIBLE : Status.EMPTY;
+                    int idx = enabledOrder.indexOf(name);
+                    boolean en = (idx >= 0) && validArchive;
+                    ModInfo mi = new ModInfo(name, id, validArchive ? 1 : 0, 0, Math.max(0L, size),
+                            st, en, en ? (idx + 1) : 0);
+                    if (en) found.put(name, mi);
+                    else inactive.add(mi);
+                    continue;
+                }
 
                 List<ModDoc> docs = new ArrayList<>();
-                collectModDocs(cr, tree, id, "", docs, 0);
+                boolean truncated = collectModDocs(cr, tree, id, "", docs, 0);
+                if (truncated) {
+                    PortDebug.warn("MOD", "Mod '" + name + "' alcanzo el limite de escaneo (" + MAX_MOD_SCAN_DOCS + " archivos)");
+                }
                 int assets = 0;
                 int pcs = 0;
                 long bytes = 0L;
@@ -305,7 +393,7 @@ public final class ModManager {
                         pcs++;
                     } else if (isModdableGameAsset(d.relPath)) {
                         assets++;
-                        bytes += d.size;
+                        bytes += Math.max(0L, d.size);
                     }
                 }
                 Status st;
@@ -337,8 +425,13 @@ public final class ModManager {
     }
 
     /** Aplica en memoria (overlay) los mods activos al arrancar GameActivity.
-     *  Se registran en orden inverso para que el mod #1 (arriba) sobreescriba a los inferiores. */
+     *  - Archivos sueltos se empaquetan en un unico cache/mods_overlay.zip (STORED, sin comentario).
+     *  - Archivos directos (video/, audio/directmusic/, *_cpvs.dat, texture_x/*.dat, streams_pc.dat)
+     *    y paquetes .dat/.zip validos se registran en orden inverso (menor -> mayor prioridad)
+     *    para que el prepend de 0x85D1C4 deje al mod #1 y el overlay al frente. */
     public static int registerActiveMods(Context c, Uri tree) {
+        ModRegisterSummary summary = new ModRegisterSummary();
+        lastRegisterSummary = summary;
         if (tree == null || !Native.LOADED) return 0;
         List<String> enabledOrder = getEnabledMods(c);
         if (enabledOrder.isEmpty()) return 0;
@@ -348,6 +441,39 @@ public final class ModManager {
         for (ModInfo m : mods) byName.put(m.name, m);
 
         ContentResolver cr = c.getContentResolver();
+        List<ModDoc> archivesLowToHigh = new ArrayList<>();
+        // LinkedHashMap keeps first writer (highest priority mod #1)
+        Map<String, ModDoc> looseHighWins = new LinkedHashMap<>();
+        StringBuilder warn = new StringBuilder();
+
+        // First collect loose files from highest -> lowest so Mod #1 wins deduplication
+        for (int i = 0; i < enabledOrder.size(); i++) {
+            String name = enabledOrder.get(i);
+            ModInfo info = byName.get(name);
+            if (info == null || (info.status != Status.COMPATIBLE && info.status != Status.MIXED_PC_AND_DATA)) {
+                continue;
+            }
+            summary.activeCount++;
+            boolean isLooseFileMod = !isDirDoc(cr, tree, info.docId);
+            if (isLooseFileMod) continue; // handled in archive pass
+            List<ModDoc> docs = new ArrayList<>();
+            boolean trunc = collectModDocs(cr, tree, info.docId, "", docs, 0);
+            if (trunc) {
+                if (warn.length() > 0) warn.append("; ");
+                warn.append(name).append(" truncado >").append(MAX_MOD_SCAN_DOCS);
+            }
+            for (ModDoc d : docs) {
+                if (!isModdableGameAsset(d.relPath)) continue;
+                String norm = d.relPath.replace('\\', '/').toLowerCase(Locale.US);
+                while (norm.startsWith("/")) norm = norm.substring(1);
+                if (isArchiveExtension(norm) || isDirectOverridePath(norm)) continue;
+                if (!looseHighWins.containsKey(norm)) {
+                    looseHighWins.put(norm, d);
+                }
+            }
+        }
+
+        // Now register direct overrides & valid archives in reverse (lowest -> highest priority)
         int totalApplied = 0;
         for (int i = enabledOrder.size() - 1; i >= 0; i--) {
             String name = enabledOrder.get(i);
@@ -355,24 +481,226 @@ public final class ModManager {
             if (info == null || (info.status != Status.COMPATIBLE && info.status != Status.MIXED_PC_AND_DATA)) {
                 continue;
             }
+            boolean isLooseFileMod = !isDirDoc(cr, tree, info.docId);
+            if (isLooseFileMod) {
+                Uri uri = DocumentsContract.buildDocumentUriUsingTree(tree, info.docId);
+                archivesLowToHigh.add(new ModDoc("mods/" + name, info.totalBytes, 0L, uri));
+                continue;
+            }
             List<ModDoc> docs = new ArrayList<>();
             collectModDocs(cr, tree, info.docId, "", docs, 0);
-            int modFiles = 0;
             for (ModDoc d : docs) {
                 if (!isModdableGameAsset(d.relPath)) continue;
-                try (ParcelFileDescriptor pfd = cr.openFileDescriptor(d.uri, "r")) {
-                    if (pfd != null) {
-                        Native.registerDataFd(d.relPath, pfd.getFd(), d.size);
-                        modFiles++;
+                String norm = d.relPath.replace('\\', '/').toLowerCase(Locale.US);
+                while (norm.startsWith("/")) norm = norm.substring(1);
+                if (isDirectOverridePath(norm)) {
+                    if (registerUriFd(cr, norm, d.uri, d.size, true)) {
+                        summary.directOverrides++;
                         totalApplied++;
                     }
-                } catch (Exception e) {
-                    PortDebug.warn("DATA", "Mod " + name + " fallo en " + d.relPath + ": " + e.getMessage());
+                } else if (isArchiveExtension(norm)) {
+                    if (GameDataManager.isValidMc2ArchiveUri(c, d.uri, d.size)) {
+                        String mountName = norm.equals("assets_p.dat")
+                                ? ("mod_" + sanitizeKey(name) + "_assets_p.dat")
+                                : ("mod_" + sanitizeKey(name) + "_" + norm.replace('/', '_'));
+                        archivesLowToHigh.add(new ModDoc(mountName, d.size, d.lastModified, d.uri));
+                    } else {
+                        PortDebug.warn("MOD", "Archivo ignorado (no es Dave/DAVE/ZIP valido): " + name + "/" + norm);
+                        if (warn.length() > 0) warn.append("; ");
+                        warn.append(norm).append(" invalido");
+                    }
                 }
             }
-            PortDebug.data("MOD activo #" + info.priority + " aplicado: " + name + " (" + modFiles + " archivo(s))");
         }
+
+        // Mount collected mod archives (lowest -> highest so 0x85D1C4 prepend puts highest at HEAD)
+        for (ModDoc arch : archivesLowToHigh) {
+            if (registerUriFd(cr, arch.relPath, arch.uri, arch.size, true)) {
+                summary.mountedArchives++;
+                totalApplied++;
+                PortDebug.mod("Archivo mod registrado: " + arch.relPath + " (" + GameDataManager.human(arch.size) + ")");
+            }
+        }
+
+        // Build/reuse single cached overlay ZIP for loose mod files and register LAST (highest priority HEAD)
+        if (!looseHighWins.isEmpty()) {
+            File overlay = buildOrReuseOverlayZip(c, looseHighWins);
+            if (overlay != null && overlay.isFile()) {
+                try (ParcelFileDescriptor pfd = ParcelFileDescriptor.open(overlay, ParcelFileDescriptor.MODE_READ_ONLY)) {
+                    Native.registerDataFdEx("mods_overlay.zip", pfd.getFd(), overlay.length(), true);
+                    summary.mountedArchives++;
+                    summary.loosePackedFiles = looseHighWins.size();
+                    totalApplied++;
+                    PortDebug.mod("Overlay suelto montado: mods_overlay.zip (" + looseHighWins.size()
+                            + " archivos, " + GameDataManager.human(overlay.length()) + ")");
+                } catch (Exception e) {
+                    PortDebug.warn("MOD", "No se pudo registrar mods_overlay.zip: " + e.getMessage());
+                    if (warn.length() > 0) warn.append("; ");
+                    warn.append("overlay fallo");
+                }
+            }
+        }
+
+        summary.warning = warn.toString();
+        lastRegisterSummary = summary;
+        PortDebug.mod("Resumen mods: activos=" + summary.activeCount
+                + " archives=" + summary.mountedArchives
+                + " loose=" + summary.loosePackedFiles
+                + " direct=" + summary.directOverrides
+                + (summary.warning.isEmpty() ? "" : (" warn=" + summary.warning)));
         return totalApplied;
+    }
+
+    private static boolean registerUriFd(ContentResolver cr, String relPath, Uri uri, long hintSize, boolean isMod) {
+        try (ParcelFileDescriptor pfd = cr.openFileDescriptor(uri, "r")) {
+            if (pfd == null) return false;
+            long sz = hintSize > 0L ? hintSize : pfd.getStatSize();
+            Native.registerDataFdEx(relPath, pfd.getFd(), sz, isMod);
+            return true;
+        } catch (Exception e) {
+            PortDebug.warn("MOD", "Fallo abriendo FD mod " + relPath + ": " + e.getMessage());
+            return false;
+        }
+    }
+
+    private static boolean isDirDoc(ContentResolver cr, Uri tree, String docId) {
+        Uri uri = DocumentsContract.buildDocumentUriUsingTree(tree, docId);
+        try (Cursor c = cr.query(uri, new String[]{DocumentsContract.Document.COLUMN_MIME_TYPE}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                return DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(0));
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private static String sanitizeKey(String s) {
+        return s.replaceAll("[^a-zA-Z0-9._-]", "_").toLowerCase(Locale.US);
+    }
+
+    private static File buildOrReuseOverlayZip(Context c, Map<String, ModDoc> merged) {
+        File cacheDir = new File(c.getFilesDir(), "mc2/cache");
+        if (!cacheDir.exists()) cacheDir.mkdirs();
+        File zipFile = new File(cacheDir, OVERLAY_ZIP_NAME);
+        File sigFile = new File(cacheDir, OVERLAY_SIG_NAME);
+
+        StringBuilder sigSb = new StringBuilder();
+        sigSb.append("v1|").append(merged.size()).append('\n');
+        for (Map.Entry<String, ModDoc> e : merged.entrySet()) {
+            ModDoc d = e.getValue();
+            sigSb.append(e.getKey()).append('|').append(d.size).append('|').append(d.lastModified)
+                 .append('|').append(d.uri).append('\n');
+        }
+        String sig = sigSb.toString();
+
+        if (zipFile.isFile() && zipFile.length() > 22L && sigFile.isFile()) {
+            String prev = readSmallText(sigFile);
+            if (sig.equals(prev)) {
+                return zipFile;
+            }
+        }
+
+        File tmp = new File(cacheDir, OVERLAY_ZIP_NAME + ".tmp");
+        ContentResolver cr = c.getContentResolver();
+        byte[] buf = new byte[65536];
+        int packed = 0;
+        try (FileOutputStream fos = new FileOutputStream(tmp, false);
+             BufferedOutputStream bos = new BufferedOutputStream(fos, 65536);
+             ZipOutputStream zos = new ZipOutputStream(bos)) {
+            zos.setMethod(ZipOutputStream.STORED);
+            zos.setComment(null); // MC2 rejects ZIP files with zipfile comments
+            for (Map.Entry<String, ModDoc> e : merged.entrySet()) {
+                File scratch = readUriToTempFile(cr, e.getValue().uri, cacheDir);
+                if (scratch == null) continue;
+                try {
+                    long len = scratch.length();
+                    long crc = computeCrc32(scratch, buf);
+                    ZipEntry ze = new ZipEntry(e.getKey());
+                    ze.setMethod(ZipEntry.STORED);
+                    ze.setSize(len);
+                    ze.setCompressedSize(len);
+                    ze.setCrc(crc);
+                    zos.putNextEntry(ze);
+                    try (FileInputStream in = new FileInputStream(scratch)) {
+                        int r;
+                        while ((r = in.read(buf)) > 0) zos.write(buf, 0, r);
+                    }
+                    zos.closeEntry();
+                    packed++;
+                } finally {
+                    scratch.delete();
+                }
+            }
+            zos.finish();
+            zos.flush();
+        } catch (Exception e) {
+            PortDebug.warn("MOD", "Error generando mods_overlay.zip: " + e.getMessage());
+            tmp.delete();
+            return null;
+        }
+        if (packed == 0) {
+            tmp.delete();
+            return null;
+        }
+        if (!tmp.renameTo(zipFile)) {
+            if (zipFile.delete() && !tmp.renameTo(zipFile)) {
+                tmp.delete();
+                return null;
+            }
+        }
+        writeSmallText(sigFile, sig);
+        return zipFile;
+    }
+
+    private static File readUriToTempFile(ContentResolver cr, Uri uri, File dir) {
+        File tmp = new File(dir, "mod_entry_" + System.nanoTime() + ".tmp");
+        byte[] buf = new byte[65536];
+        try (InputStream in = cr.openInputStream(uri);
+             FileOutputStream out = new FileOutputStream(tmp, false)) {
+            if (in == null) {
+                tmp.delete();
+                return null;
+            }
+            int r;
+            while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
+            out.flush();
+            return tmp;
+        } catch (Exception e) {
+            tmp.delete();
+            return null;
+        }
+    }
+
+    private static long computeCrc32(File f, byte[] buf) throws IOException {
+        CRC32 crc = new CRC32();
+        try (FileInputStream in = new FileInputStream(f)) {
+            int r;
+            while ((r = in.read(buf)) > 0) crc.update(buf, 0, r);
+        }
+        return crc.getValue();
+    }
+
+    private static String readSmallText(File f) {
+        try (FileInputStream fis = new FileInputStream(f)) {
+            byte[] data = new byte[(int) Math.min(f.length(), 2 * 1024 * 1024)];
+            int off = 0;
+            while (off < data.length) {
+                int r = fis.read(data, off, data.length - off);
+                if (r <= 0) break;
+                off += r;
+            }
+            return new String(data, 0, off, StandardCharsets.UTF_8);
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private static void writeSmallText(File f, String content) {
+        try (FileOutputStream fos = new FileOutputStream(f, false)) {
+            fos.write(content.getBytes(StandardCharsets.UTF_8));
+            fos.flush();
+        } catch (Exception ignored) {
+        }
     }
 
     // ------------------------------------------------------------- Importar / Borrar
@@ -382,10 +710,15 @@ public final class ModManager {
         if (tree == null || !GameDataManager.hasTreeWritePermission(c)) {
             return "Se requiere permiso de escritura en la carpeta del juego (tocar Cambiar una vez).";
         }
-        String baseName = (displayName == null || displayName.trim().isEmpty())
-                ? "Mod_" + System.currentTimeMillis()
+        String resolvedName = (displayName == null || displayName.trim().isEmpty())
+                ? queryDisplayName(c, zipUri)
                 : displayName.trim();
-        if (baseName.toLowerCase(Locale.US).endsWith(".zip")) {
+        String baseName = (resolvedName == null || resolvedName.trim().isEmpty())
+                ? "Mod_" + System.currentTimeMillis()
+                : resolvedName.trim();
+        String lowerBase = baseName.toLowerCase(Locale.US);
+        boolean isDatDirect = lowerBase.endsWith(".dat");
+        if (lowerBase.endsWith(".zip")) {
             baseName = baseName.substring(0, baseName.length() - 4);
         }
         baseName = baseName.replaceAll("[\\\\/:*?\"<>|]", "_");
@@ -394,50 +727,107 @@ public final class ModManager {
         String rootId = DocumentsContract.getTreeDocumentId(tree);
         String modsDirId = findChildDirId(cr, tree, rootId, MODS_DIR, true);
         if (modsDirId == null) return "No se pudo crear la carpeta mods/.";
-        String targetModId = findChildDirId(cr, tree, modsDirId, baseName, true);
-        if (targetModId == null) return "No se pudo crear mods/" + baseName;
 
-        // Primero inspeccionar si todas las rutas del ZIP vienen envueltas en una carpeta raiz unica
-        String commonPrefix = null;
+        // Fast path: direct .dat archive
+        if (isDatDirect) {
+            if (!GameDataManager.isValidMc2ArchiveUri(c, zipUri, 0L)) {
+                return "El archivo .dat no es un paquete Dave/DAVE/ZIP valido para MC2.";
+            }
+            Map<String, Uri> rootMods = listChildFiles(cr, tree, modsDirId);
+            Uri dst = rootMods.get(baseName.toLowerCase(Locale.US));
+            try {
+                if (dst == null) {
+                    Uri modsUri = DocumentsContract.buildDocumentUriUsingTree(tree, modsDirId);
+                    dst = DocumentsContract.createDocument(cr, modsUri, "application/octet-stream", baseName);
+                }
+                if (dst == null) return "No se pudo crear mods/" + baseName;
+                copyUri(cr, zipUri, dst);
+                return "Paquete mod '" + baseName + "' importado.";
+            } catch (Exception e) {
+                return "Error copiando .dat: " + e.getMessage();
+            }
+        }
+
+        // Copy ZIP once into app cache so we can use random-access ZipFile (no double SAF pass)
+        File cacheDir = new File(c.getFilesDir(), "mc2/cache");
+        if (!cacheDir.exists()) cacheDir.mkdirs();
+        File tmpZip = new File(cacheDir, "import_mod_" + System.nanoTime() + ".zip");
+        byte[] buf = new byte[65536];
         try (InputStream raw = cr.openInputStream(zipUri);
-             ZipInputStream zis = new ZipInputStream(new BufferedInputStream(raw))) {
-            ZipEntry e;
-            while ((e = zis.getNextEntry()) != null) {
+             FileOutputStream fos = new FileOutputStream(tmpZip, false)) {
+            if (raw == null) return "No se pudo abrir el ZIP.";
+            int r;
+            while ((r = raw.read(buf)) > 0) fos.write(buf, 0, r);
+            fos.flush();
+        } catch (Exception e) {
+            tmpZip.delete();
+            return "No se pudo leer el ZIP: " + e.getMessage();
+        }
+
+        try (ZipFile zf = new ZipFile(tmpZip)) {
+            // Detect single wrapper root folder AND check if ZIP itself is already an MC2 archive
+            String commonPrefix = null;
+            boolean hasAssets = false;
+            boolean hasDirectMc2Dirs = false;
+            Enumeration<? extends ZipEntry> scan = zf.entries();
+            while (scan.hasMoreElements()) {
+                ZipEntry e = scan.nextElement();
                 String n = e.getName().replace('\\', '/');
                 while (n.startsWith("/")) n = n.substring(1);
                 if (n.isEmpty() || n.contains("..")) continue;
                 int slash = n.indexOf('/');
-                if (slash <= 0) {
+                if (slash > 0) {
+                    String top = n.substring(0, slash);
+                    String lowTop = top.toLowerCase(Locale.US);
+                    if (isTopLevelMc2Dir(lowTop)) hasDirectMc2Dirs = true;
+                    if (commonPrefix == null) commonPrefix = top;
+                    else if (!commonPrefix.equals(top)) commonPrefix = "";
+                } else {
                     commonPrefix = "";
-                    break;
                 }
-                String top = n.substring(0, slash);
-                if (commonPrefix == null) commonPrefix = top;
-                else if (!commonPrefix.equals(top)) {
-                    commonPrefix = "";
-                    break;
-                }
+                if (!e.isDirectory() && isModdableGameAsset(n)) hasAssets = true;
             }
-        } catch (Exception e) {
-            return "No se pudo leer el ZIP: " + e.getMessage();
-        }
-        if (commonPrefix != null && !commonPrefix.isEmpty()) {
-            String lowTop = commonPrefix.toLowerCase(Locale.US);
-            if (lowTop.equals("city") || lowTop.equals("texture_x") || lowTop.equals("audio")
-                    || lowTop.equals("video") || lowTop.equals("tune") || lowTop.equals("userdata")) {
+            if (commonPrefix != null && !commonPrefix.isEmpty() && isTopLevelMc2Dir(commonPrefix.toLowerCase(Locale.US))) {
                 commonPrefix = "";
             }
-        }
 
-        int extracted = 0;
-        byte[] buf = new byte[32768];
-        Map<String, String> dirCache = new HashMap<>();
-        dirCache.put("", targetModId);
+            // If it is already an MC2-ready flat archive (e.g. tune/, city/, model/... with no PC junk),
+            // store as a single mods/<name>.zip without exploding thousands of SAF documents.
+            if (hasDirectMc2Dirs && commonPrefix != null && commonPrefix.isEmpty() && hasAssets
+                    && !hasUnsupportedCompression(zf)
+                    && GameDataManager.isValidZipFileNoComment(tmpZip)) {
+                String zipFileName = baseName + ".zip";
+                Map<String, Uri> existingRoot = listChildFiles(cr, tree, modsDirId);
+                Uri dst = existingRoot.get(zipFileName.toLowerCase(Locale.US));
+                if (dst == null) {
+                    Uri modsUri = DocumentsContract.buildDocumentUriUsingTree(tree, modsDirId);
+                    dst = DocumentsContract.createDocument(cr, modsUri, "application/zip", zipFileName);
+                }
+                if (dst != null) {
+                    try (FileInputStream in = new FileInputStream(tmpZip);
+                         OutputStream out = cr.openOutputStream(dst, "wt")) {
+                        if (out != null) {
+                            int r;
+                            while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
+                            out.flush();
+                            return "Paquete mod '" + zipFileName + "' importado (directo, sin extraer).";
+                        }
+                    }
+                }
+            }
 
-        try (InputStream raw = cr.openInputStream(zipUri);
-             ZipInputStream zis = new ZipInputStream(new BufferedInputStream(raw))) {
-            ZipEntry e;
-            while ((e = zis.getNextEntry()) != null) {
+            String targetModId = findChildDirId(cr, tree, modsDirId, baseName, true);
+            if (targetModId == null) return "No se pudo crear mods/" + baseName;
+
+            int extracted = 0;
+            int skippedPc = 0;
+            Map<String, String> dirCache = new HashMap<>();
+            Map<String, Map<String, Uri>> fileCache = new HashMap<>();
+            dirCache.put("", targetModId);
+
+            Enumeration<? extends ZipEntry> entries = zf.entries();
+            while (entries.hasMoreElements()) {
+                ZipEntry e = entries.nextElement();
                 if (e.isDirectory()) continue;
                 String rel = e.getName().replace('\\', '/');
                 while (rel.startsWith("/")) rel = rel.substring(1);
@@ -447,6 +837,10 @@ public final class ModManager {
                     rel = rel.substring(commonPrefix.length() + 1);
                 }
                 if (rel.isEmpty()) continue;
+                if (isPcBinaryOrConfig(rel) || isIgnoredDocOrMeta(rel)) {
+                    skippedPc++;
+                    continue;
+                }
 
                 int lastSlash = rel.lastIndexOf('/');
                 String parentRel = (lastSlash > 0) ? rel.substring(0, lastSlash) : "";
@@ -456,30 +850,63 @@ public final class ModManager {
                 String parentId = ensureRelDir(cr, tree, targetModId, parentRel, dirCache);
                 if (parentId == null) continue;
 
-                Map<String, Uri> existing = listChildFiles(cr, tree, parentId);
-                Uri dst = existing.get(fileName.toLowerCase(Locale.US));
+                Map<String, Uri> existing = fileCache.get(parentId);
+                if (existing == null) {
+                    existing = listChildFiles(cr, tree, parentId);
+                    fileCache.put(parentId, existing);
+                }
+                String key = fileName.toLowerCase(Locale.US);
+                Uri dst = existing.get(key);
                 if (dst == null) {
                     Uri parentUri = DocumentsContract.buildDocumentUriUsingTree(tree, parentId);
                     dst = DocumentsContract.createDocument(cr, parentUri,
                             "application/octet-stream", fileName);
+                    if (dst != null) existing.put(key, dst);
                 }
                 if (dst == null) continue;
 
-                try (OutputStream out = cr.openOutputStream(dst, "wt")) {
+                try (InputStream in = zf.getInputStream(e);
+                     OutputStream out = cr.openOutputStream(dst, "wt")) {
                     if (out == null) continue;
                     int r;
-                    while ((r = zis.read(buf)) > 0) out.write(buf, 0, r);
+                    while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
                     out.flush();
                     extracted++;
-                    if (cb != null) cb.onProgress("Importando " + fileName + " (" + extracted + ")...");
+                    if (cb != null && (extracted % 10 == 0 || extracted == 1)) {
+                        cb.onProgress("Importando " + fileName + " (" + extracted + ")...");
+                    }
                 }
             }
+            if (extracted > 0) {
+                return "Mod '" + baseName + "' importado (" + extracted + " archivos"
+                        + (skippedPc > 0 ? ", " + skippedPc + " PC/meta omitidos" : "") + ").";
+            }
+            return skippedPc > 0
+                    ? "ZIP omitido: solo contenia archivos PC/doc (" + skippedPc + ")."
+                    : "El archivo ZIP no contenia archivos validos.";
         } catch (Exception e) {
             return "Error extrayendo ZIP: " + e.getMessage();
+        } finally {
+            tmpZip.delete();
         }
-        return extracted > 0
-                ? "Mod '" + baseName + "' importado (" + extracted + " archivos)."
-                : "El archivo ZIP no contenía archivos válidos.";
+    }
+
+    private static boolean hasUnsupportedCompression(ZipFile zf) {
+        Enumeration<? extends ZipEntry> it = zf.entries();
+        while (it.hasMoreElements()) {
+            ZipEntry ze = it.nextElement();
+            if (ze.isDirectory()) continue;
+            int m = ze.getMethod();
+            if (m != ZipEntry.STORED && m != ZipEntry.DEFLATED) return true;
+        }
+        return false;
+    }
+
+    private static boolean isTopLevelMc2Dir(String lowTop) {
+        return lowTop.equals("city") || lowTop.equals("texture_x") || lowTop.equals("audio")
+                || lowTop.equals("video") || lowTop.equals("tune") || lowTop.equals("model")
+                || lowTop.equals("geometry") || lowTop.equals("bound") || lowTop.equals("anim")
+                || lowTop.equals("fonts") || lowTop.equals("userdata");
     }
 
     private static String ensureRelDir(ContentResolver cr, Uri tree, String rootId,

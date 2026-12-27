@@ -22,7 +22,6 @@ public final class PortDebug {
     }
 
     public static void data(String msg) {
-        if (!BuildConfig.DEBUG) return;
         Log.i(TAG, "[DATA] " + msg);
     }
 
@@ -37,8 +36,15 @@ public final class PortDebug {
     }
 
     public static void life(String msg) {
-        if (!BuildConfig.DEBUG) return;
         Log.i(TAG, "[LIFE] " + msg);
+    }
+
+    public static void mod(String msg) {
+        Log.i(TAG, "[MOD] " + msg);
+    }
+
+    public static void cheat(String msg) {
+        Log.i(TAG, "[CHEAT] " + msg);
     }
 
     public static void test(String msg) {

@@ -32,8 +32,7 @@ public final class AppLang {
 
     public static void sync(Context c) {
         if (c == null) return;
-        int mode = c.getSharedPreferences("mc2_settings", Context.MODE_PRIVATE)
-                .getInt("app_language", LANG_AUTO);
+        int mode = ProcessPrefs.getInt(c, "mc2_settings", "app_language", LANG_AUTO);
         apply(mode);
     }
 

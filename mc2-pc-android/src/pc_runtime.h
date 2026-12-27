@@ -29,8 +29,16 @@ int mc2_pc_is_stop_requested(void);
 
 /* Registro de descriptores SAF para los datos de solo lectura. */
 void mc2_pc_register_data_fd(const char *relative_path, int fd, long long size);
+int mc2_pc_register_data_fd_ex(const char *relative_path, int fd, long long size, int is_mod);
 void mc2_pc_clear_data_fds(void);
 int mc2_pc_data_fd_count(void);
+
+/* Registro asincrono de sesion (buffer circular de 64 KB sin I/O por fotograma). */
+void mc2_pc_set_log_dir(const char *dir);
+void mc2_pc_flush_session_log(void);
+const char *mc2_pc_get_crash_snapshot(uint32_t *out_esp, uint32_t *out_last_icall,
+                                      uint32_t *out_builtin_mask, uint32_t *out_trainer_mask,
+                                      int *out_mc2hook_enabled, int *out_mod_fds);
 
 /* Resumen del uso real de los archivos del arbol SAF (para diagnostico). */
 const char *mc2_pc_data_usage_summary(void);
@@ -138,6 +146,25 @@ typedef struct {
     float fog_start;          /* D3DRS_FOGSTART */
     float fog_end;            /* D3DRS_FOGEND */
     float fog_density;        /* D3DRS_FOGDENSITY */
+    /* Hardware Vertex Transform (GPU): si hw_vtx != 0 dibuja directo desde VBO/IBO D3D9 */
+    uint8_t  hw_vtx;
+    uint8_t  hw_has_cpv;
+    uint16_t hw_vb0_stride;
+    uint32_t hw_vb0_va;
+    const uint8_t *hw_vb0_ptr;
+    uint32_t hw_vb0_size;
+    uint32_t hw_vb0_ver;
+    uint32_t hw_vb0_off;
+    uint32_t hw_vb1_va;
+    const uint8_t *hw_vb1_ptr;
+    uint32_t hw_vb1_size;
+    uint32_t hw_vb1_ver;
+    uint32_t hw_vb1_off;
+    uint32_t hw_ib_va;
+    const uint8_t *hw_ib_ptr;
+    uint32_t hw_ib_size;
+    uint32_t hw_ib_ver;
+    float    hw_wvp[16];
 } Mc2DrawBatch;
 
 typedef struct {
@@ -155,6 +182,7 @@ typedef struct {
 /* Acquire latest completed D3D9 frame for GLES rendering (thread-safe) */
 const Mc2RenderFrame *mc2_pc_acquire_render_frame(void);
 void mc2_pc_release_render_frame(void);
+void mc2_pc_mark_gl_frame_consumed(uint32_t frame_id);
 
 /* Inject DirectInput8 DIK_* key state (pressed: 1 or 0) from Android touch/gamepad */
 void mc2_pc_set_key_state(int dik_code, int pressed);
@@ -168,6 +196,13 @@ void mc2_pc_set_mouse_state(int x, int y, int dx, int dy, int left_down, int msg
 /* Active D3D9 device backbuffer dimensions (e.g. 1280x720 by default) */
 int mc2_pc_get_dev_w(void);
 int mc2_pc_get_dev_h(void);
+
+/* Frame pacing del hilo del juego. 0 desactiva el sleep interno de Present()
+   y deja que el render loop de Android aplique su propio limite. */
+void mc2_pc_set_target_fps(int fps);
+
+/* Activa o desactiva la transformacion de vertices estaticos en GPU (Hardware Vertex Transform). */
+void mc2_pc_set_hw_vtx_transform(int enabled);
 
 /* Mix active audio samples/streams into stereo 16-bit PCM for AAudio callback */
 void mc2_audio_mix(int16_t *out_buffer, int num_frames, int sample_rate);
@@ -201,6 +236,13 @@ typedef struct {
 
 void mc2_pc_set_mc2hook_config(const Mc2HookConfig *cfg);
 void mc2_pc_get_mc2hook_config(Mc2HookConfig *out);
+void mc2_pc_set_widescreen(float x_scale, float fov_scale);
+
+void mc2_pc_set_cheats_config(uint32_t builtin_mask, uint32_t trainer_mask,
+                              float ai_diff, float game_speed, float nitro_mult,
+                              int traffic_density, int ped_density,
+                              int time_of_day, int weather);
+void mc2_pc_trigger_cheat_action(int action_id);
 
 int mc2hook_is_enabled(void);
 int mc2hook_reflection_res(void);

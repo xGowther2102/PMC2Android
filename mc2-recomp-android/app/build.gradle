@@ -3,8 +3,8 @@ plugins {
 }
 
 // Versión única del producto. Toda la UI y el runtime leen BuildConfig.VERSION_NAME.
-def appVersionCode = 10
-def appVersionName = '0.9.0'
+def appVersionCode = 12
+def appVersionName = '0.9.2'
 
 def keystorePropsFile = rootProject.file('keystore.properties')
 def keystoreProps = new Properties()
@@ -41,7 +41,7 @@ android {
             cmake {
                 // El runtime usa std::thread, std::mutex y std::unordered_map:
                 // desactivar excepciones convierte un bad_alloc en abort().
-                cppFlags '-std=c++17 -O2 -fexceptions -frtti'
+                cppFlags '-std=c++17 -O3 -fexceptions -frtti'
                 arguments '-DANDROID_STL=c++_static'
             }
         }
@@ -64,6 +64,8 @@ android {
         debug {
             debuggable true
             jniDebuggable true
+            versionNameSuffix '-debug.1'
+            buildConfigField 'String', 'VERSION_TAG', '"' + appVersionName + '-debug.1"'
         }
         release {
             debuggable false
@@ -91,6 +93,12 @@ android {
 
     buildFeatures {
         buildConfig true
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
     }
 
     lint {

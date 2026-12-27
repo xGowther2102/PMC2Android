@@ -61,10 +61,11 @@ CFLAGS = [
 ]
 
 
-def compile_one(c_file, extra_flags=None, force=False):
+def compile_one(c_file, extra_flags=None, force=False, hdr_mtime=0.0):
     base = os.path.splitext(os.path.basename(c_file))[0]
     o_file = os.path.join(OBJ_DIR, base + ".o")
-    if not force and os.path.exists(o_file) and os.path.getmtime(o_file) >= os.path.getmtime(c_file):
+    src_mtime = max(os.path.getmtime(c_file), hdr_mtime)
+    if not force and os.path.exists(o_file) and os.path.getmtime(o_file) >= src_mtime:
         return (base, 0, "", True)
     cmd = [CLANG, "-c", c_file, "-o", o_file] + CFLAGS + (extra_flags or [])
     res = subprocess.run(cmd, capture_output=True, text=True)
@@ -86,6 +87,11 @@ def main():
     runtime_c = os.path.join(SRC_DIR, "pc_runtime.c")
     c_files.append(runtime_c)
 
+    gen_hdrs = glob.glob(os.path.join(GEN_DIR, "*.h"))
+    src_hdrs = glob.glob(os.path.join(SRC_DIR, "*.h")) + glob.glob(os.path.join(SRC_DIR, "*.inc"))
+    gen_hdr_mtime = max((os.path.getmtime(h) for h in gen_hdrs), default=0.0)
+    rt_hdr_mtime = max((os.path.getmtime(h) for h in (gen_hdrs + src_hdrs)), default=0.0)
+
     print(f"Compiling {len(c_files)} translation units ({mode_name}) for Android ARM64 (aarch64-linux-android26)...")
     failed = 0
     done = 0
@@ -93,8 +99,11 @@ def main():
         futs = {}
         for f in c_files:
             is_rt = (f == runtime_c)
-            flags = ["-DMC2_RELEASE=1"] if (is_rt and args.release) else []
-            futs[ex.submit(compile_one, f, flags, is_rt and force_runtime)] = f
+            flags = ["-O3"] if is_rt else []
+            if is_rt and args.release:
+                flags.append("-DMC2_RELEASE=1")
+            hm = rt_hdr_mtime if is_rt else gen_hdr_mtime
+            futs[ex.submit(compile_one, f, flags, is_rt and force_runtime, hm)] = f
         for fut in as_completed(futs):
             base, rc, err, cached = fut.result()
             done += 1

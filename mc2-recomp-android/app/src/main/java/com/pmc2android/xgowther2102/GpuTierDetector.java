@@ -109,10 +109,11 @@ final class GpuTierDetector {
             if (num >= 720) return Tier.ULTRA;
             return Tier.HIGH;
         }
-        if (g.contains("mali-g")) {
+        if (g.contains("mali-g") || g.contains("g1-ultra")) {
             int num = extractNumberAfter(g, "mali-g");
-            if (num >= 710 || num == 78 || num == 77) return Tier.HIGH;
-            if (num >= 68 || num == 76 || num == 72) return Tier.MID;
+            if (g.contains("g1-ultra") || num >= 900) return Tier.ULTRA;
+            if (num >= 615 || num == 78 || num == 77) return Tier.HIGH;
+            if (num >= 68 || num == 76 || num == 72 || num == 610) return Tier.MID;
             return Tier.LOW;
         }
         if (g.contains("mali-") || g.contains("powervr")) {
@@ -123,7 +124,7 @@ final class GpuTierDetector {
         if (g.contains("xclipse")) {
             int num = extractNumberAfter(g, "xclipse");
             if (num >= 940) return Tier.ULTRA;
-            if (num >= 920) return Tier.HIGH;
+            if (num >= 920 || num >= 540) return Tier.HIGH;
             return Tier.MID;
         }
 

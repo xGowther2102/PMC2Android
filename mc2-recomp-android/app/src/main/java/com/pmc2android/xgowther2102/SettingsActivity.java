@@ -57,18 +57,26 @@ public class SettingsActivity extends Activity {
 
     // Gráficos + Mejoras Nivel 1, 2 & 3
     private Spinner rendererSpinner;
+    private Spinner aspectSpinner;
     private Spinner fpsSpinner;
     private Spinner anisoSpinner;
     private Spinner msaaSpinner;
     private SeekBar scaleBar;
     private TextView scaleValue;
     private Switch vsyncSwitch;
+    private Switch hwVtxSwitch;
+    private Switch ditherSwitch;
     private Switch filterSwitch;
+    private Switch mipmapsSwitch;
     private Switch depth24Switch;
     private Switch fogSwitch;
     private Switch bloomSwitch;
+    private SeekBar bloomStrengthBar;
+    private TextView bloomStrengthValue;
     private Switch fxaaSwitch;
     private Switch nightEnhanceSwitch;
+    private SeekBar gammaBar;
+    private TextView gammaValue;
 
     // Controles
     private Spinner schemeSpinner;
@@ -408,6 +416,33 @@ public class SettingsActivity extends Activity {
                 "Evita cortes de imagen (tearing) manteniendo estabilidad.",
                 "Prevents screen tearing while keeping frame pacing stable.")));
 
+        left.addView(fieldLabel(AppLang.t("Relación de aspecto", "Aspect Ratio")));
+        aspectSpinner = new Spinner(this);
+        aspectSpinner.setAdapter(new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_dropdown_item,
+                new String[]{
+                        AppLang.t("16:9 (Original)", "16:9 (Original)"),
+                        AppLang.t("Pantalla completa (20:9 / Sin bordes)", "Fullscreen (20:9 / No Bars)")
+                }));
+        aspectSpinner.setSelection(cfg.aspectMode == GameConfig.ASPECT_FULLSCREEN ? 1 : 0);
+        styleSpinner(aspectSpinner);
+        left.addView(aspectSpinner);
+        left.addView(note(AppLang.t(
+                "Pantalla completa rellena toda la pantalla eliminando las barras negras laterales.",
+                "Fullscreen fills the entire display, removing side black bars.")));
+
+        hwVtxSwitch = makeSwitch(AppLang.t("Hardware Vertex Transform (GPU)", "Hardware Vertex Transform (GPU)"), cfg.hwVertexTransform);
+        left.addView(hwVtxSwitch);
+        left.addView(note(AppLang.t(
+                "Transforma la geometría estática de la ciudad directo en GPU; reduce drásticamente el uso de CPU.",
+                "Transforms static city geometry directly on GPU; drastically cuts CPU load.")));
+
+        ditherSwitch = makeSwitch(AppLang.t("Dithering de color (GL_DITHER)", "Color Dithering (GL_DITHER)"), cfg.ditherEnabled);
+        left.addView(ditherSwitch);
+        left.addView(note(AppLang.t(
+                "Suaviza bandas de degradado en cielos nocturnos y niebla.",
+                "Smooths color banding in night skies and atmospheric fog.")));
+
         LinearLayout right = glassCard();
         right.addView(sectionHeader(AppLang.t("Mejoras Gráficas (Nivel 1, 2 & 3)", "Graphics Enhancements (Tier 1, 2 & 3)"), LauncherArtView.NITRO_GREEN));
 
@@ -427,11 +462,17 @@ public class SettingsActivity extends Activity {
                 "Suaviza bordes de autos y edificios con FBO multisample (requiere OpenGL ES 3).",
                 "Smooths vehicle and building edges via multisample FBO (requires OpenGL ES 3).")));
 
-        filterSwitch = makeSwitch(AppLang.t("Filtrado trilineal + mipmaps", "Trilinear filtering + mipmaps"), cfg.linearFilter);
+        filterSwitch = makeSwitch(AppLang.t("Filtrado lineal de texturas", "Linear Texture Filtering"), cfg.linearFilter);
         right.addView(filterSwitch);
         right.addView(note(AppLang.t(
-                "Activa GL_LINEAR_MIPMAP_LINEAR y elimina líneas negras en texturas.",
-                "Enables GL_LINEAR_MIPMAP_LINEAR and removes dark texture seams.")));
+                "Suaviza texturas (GL_LINEAR); desactivado usa estilo pixelado retro (GL_NEAREST).",
+                "Smooths textures (GL_LINEAR); off uses sharp retro pixelated style (GL_NEAREST).")));
+
+        mipmapsSwitch = makeSwitch(AppLang.t("Mipmaps (Filtrado trilineal)", "Mipmaps (Trilinear Filtering)"), cfg.mipmapsEnabled);
+        right.addView(mipmapsSwitch);
+        right.addView(note(AppLang.t(
+                "Genera niveles mipmap para reducir brillo/aliasing lejano; desactivar ahorra RAM GPU.",
+                "Generates mipmaps to reduce distant shimmering; disabling saves GPU RAM.")));
 
         right.addView(fieldLabel(AppLang.t("Filtrado Anisotrópico", "Anisotropic Filtering")));
         anisoSpinner = new Spinner(this);
@@ -468,6 +509,18 @@ public class SettingsActivity extends Activity {
                 "Añade halo luminoso suave a faros, frenos, carteles neón y llamas nitro.",
                 "Adds soft glow to headlights, brake lights, neon signs, and nitro flames.")));
 
+        right.addView(fieldLabel(AppLang.t("Intensidad del Bloom", "Bloom Intensity")));
+        LinearLayout bloomRow = Ui.row(this);
+        bloomStrengthBar = new SeekBar(this);
+        bloomStrengthBar.setMax(90); // 10..100
+        bloomStrengthBar.setProgress(GameConfig.clamp(cfg.bloomStrength, 10, 100) - 10);
+        bloomStrengthValue = Ui.text(this, cfg.bloomStrength + "%", 14f, LauncherArtView.NITRO_GREEN, true);
+        bloomStrengthValue.setMinWidth(Ui.dp(this, 56));
+        bloomStrengthValue.setGravity(Gravity.END);
+        bloomRow.addView(bloomStrengthBar, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        bloomRow.addView(bloomStrengthValue);
+        right.addView(bloomRow);
+
         fxaaSwitch = makeSwitch(AppLang.t("FXAA (Anti-Aliasing rápido)", "FXAA (Fast Anti-Aliasing)"), cfg.fxaaEnabled);
         right.addView(fxaaSwitch);
         right.addView(note(AppLang.t(
@@ -479,6 +532,21 @@ public class SettingsActivity extends Activity {
         right.addView(note(AppLang.t(
                 "Acentúa detalles del asfalto/autos y mejora contraste y reflejos.",
                 "Enhances asphalt/car detail, contrast, and reflections.")));
+
+        right.addView(fieldLabel(AppLang.t("Brillo / Gamma", "Brightness / Gamma")));
+        LinearLayout gammaRow = Ui.row(this);
+        gammaBar = new SeekBar(this);
+        gammaBar.setMax(50); // 80..130
+        gammaBar.setProgress(GameConfig.clamp(cfg.gammaPercent, 80, 130) - 80);
+        gammaValue = Ui.text(this, cfg.gammaPercent + "%", 14f, LauncherArtView.FOCUS_CYAN, true);
+        gammaValue.setMinWidth(Ui.dp(this, 56));
+        gammaValue.setGravity(Gravity.END);
+        gammaRow.addView(gammaBar, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        gammaRow.addView(gammaValue);
+        right.addView(gammaRow);
+        right.addView(note(AppLang.t(
+                "100% original · sube a 110–125% para aclarar callejones nocturnos oscuros.",
+                "100% default · raise to 110–125% to brighten dark night alleys.")));
 
         TextView ver = Ui.text(this,
                 Native.LOADED
@@ -930,12 +998,38 @@ public class SettingsActivity extends Activity {
         }));
 
         vsyncSwitch.setOnCheckedChangeListener((b, c) -> { if (!syncingPreset) { cfg.vsync = c; markCustomPreset(); } });
+        aspectSpinner.setOnItemSelectedListener(onSelect(pos -> {
+            if (syncingPreset) return;
+            int next = (pos == 1) ? GameConfig.ASPECT_FULLSCREEN : GameConfig.ASPECT_16_9;
+            if (next == cfg.aspectMode) return;
+            cfg.aspectMode = next;
+            cfg.save(this);
+        }));
+        hwVtxSwitch.setOnCheckedChangeListener((b, c) -> { if (!syncingPreset) { cfg.hwVertexTransform = c; markCustomPreset(); } });
+        ditherSwitch.setOnCheckedChangeListener((b, c) -> { if (!syncingPreset) { cfg.ditherEnabled = c; markCustomPreset(); } });
         filterSwitch.setOnCheckedChangeListener((b, c) -> { if (!syncingPreset) { cfg.linearFilter = c; markCustomPreset(); } });
+        mipmapsSwitch.setOnCheckedChangeListener((b, c) -> { if (!syncingPreset) { cfg.mipmapsEnabled = c; markCustomPreset(); } });
         depth24Switch.setOnCheckedChangeListener((b, c) -> { if (!syncingPreset) { cfg.depth24 = c; markCustomPreset(); } });
         fogSwitch.setOnCheckedChangeListener((b, c) -> { if (!syncingPreset) { cfg.fogEnabled = c; markCustomPreset(); } });
         bloomSwitch.setOnCheckedChangeListener((b, c) -> { if (!syncingPreset) { cfg.bloomEnabled = c; markCustomPreset(); } });
+        bloomStrengthBar.setOnSeekBarChangeListener(onSeek(p -> {
+            if (syncingPreset) return;
+            int v = GameConfig.clamp(10 + Math.round(p / 2f) * 2, 10, 100);
+            if (v == cfg.bloomStrength) return;
+            cfg.bloomStrength = v;
+            bloomStrengthValue.setText(v + "%");
+            markCustomPreset();
+        }));
         fxaaSwitch.setOnCheckedChangeListener((b, c) -> { if (!syncingPreset) { cfg.fxaaEnabled = c; markCustomPreset(); } });
         nightEnhanceSwitch.setOnCheckedChangeListener((b, c) -> { if (!syncingPreset) { cfg.nightEnhance = c; markCustomPreset(); } });
+        gammaBar.setOnSeekBarChangeListener(onSeek(p -> {
+            if (syncingPreset) return;
+            int v = GameConfig.clamp(80 + Math.round(p / 5f) * 5, 80, 130);
+            if (v == cfg.gammaPercent) return;
+            cfg.gammaPercent = v;
+            gammaValue.setText(v + "%");
+            cfg.save(this);
+        }));
 
         schemeSpinner.setOnItemSelectedListener(onSelect(pos -> {
             cfg.controlScheme = pos == 1 ? GameConfig.SCHEME_CLASSIC : GameConfig.SCHEME_MODERN;
@@ -1114,12 +1208,20 @@ public class SettingsActivity extends Activity {
             scaleBar.setProgress(GameConfig.clamp(cfg.scalePercent, 50, 200) - 50);
             scaleValue.setText(cfg.scalePercent + "%");
             vsyncSwitch.setChecked(cfg.vsync);
+            aspectSpinner.setSelection(cfg.aspectMode == GameConfig.ASPECT_FULLSCREEN ? 1 : 0);
+            hwVtxSwitch.setChecked(cfg.hwVertexTransform);
+            ditherSwitch.setChecked(cfg.ditherEnabled);
             filterSwitch.setChecked(cfg.linearFilter);
+            mipmapsSwitch.setChecked(cfg.mipmapsEnabled);
             depth24Switch.setChecked(cfg.depth24);
             fogSwitch.setChecked(cfg.fogEnabled);
             bloomSwitch.setChecked(cfg.bloomEnabled);
+            bloomStrengthBar.setProgress(GameConfig.clamp(cfg.bloomStrength, 10, 100) - 10);
+            bloomStrengthValue.setText(cfg.bloomStrength + "%");
             fxaaSwitch.setChecked(cfg.fxaaEnabled);
             nightEnhanceSwitch.setChecked(cfg.nightEnhance);
+            gammaBar.setProgress(GameConfig.clamp(cfg.gammaPercent, 80, 130) - 80);
+            gammaValue.setText(cfg.gammaPercent + "%");
         } finally {
             syncingPreset = false;
         }

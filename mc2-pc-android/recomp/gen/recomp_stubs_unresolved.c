@@ -41,7 +41,13 @@ static int recomp_stub_log_on(void)
 
 void sub_00414BCE(void) { RECOMP_STUB_HIT(0x00414BCEu); g_esp += 4; /* 0x00414BCE: not detected */ }
 void sub_004231FF(void) { RECOMP_STUB_HIT(0x004231FFu); g_esp += 4; /* 0x004231FF: not detected */ }
-void sub_0061E2EB(void) { RECOMP_STUB_HIT(0x0061E2EBu); g_esp += 4; /* 0x0061E2EB: not detected */ }
+void sub_0061E2EB(void) {
+    /* MSVC x87 CRT math tail helper: fstp st(0); fstp st(0); fld1; ret */
+    g_fp_top = (g_fp_top + 2u) & 7u;
+    g_fp_top = (g_fp_top + 7u) & 7u;
+    g_fp_stack[g_fp_top] = 1.0;
+    g_esp += 4;
+}
 void sub_0061E386(void) { RECOMP_STUB_HIT(0x0061E386u); g_esp += 4; /* 0x0061E386: not detected */ }
 void sub_0061E388(void) { RECOMP_STUB_HIT(0x0061E388u); g_esp += 4; /* 0x0061E388: not detected */ }
 void sub_00620EED(void) { RECOMP_STUB_HIT(0x00620EEDu); g_esp += 4; /* 0x00620EED: not detected */ }

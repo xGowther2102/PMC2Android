@@ -59,6 +59,9 @@ public final class Native {
     /** Detiene el hilo de render. No bloqueante. */
     public static native void detach();
 
+    /** Detiene el hilo de render esperando hasta timeoutMs (para surfaceDestroyed). */
+    public static native void detachSync(int timeoutMs);
+
     /**
      * Apagado completo: detiene el juego, libera EGL y la memoria invitada.
      * BLOQUEANTE. Llamar siempre desde un hilo de fondo.
@@ -93,6 +96,14 @@ public final class Native {
             int anisoLevel, boolean depth24, boolean fogEnabled, int msaaSamples,
             boolean bloomEnabled, boolean fxaaEnabled, boolean nightEnhance);
 
+    /** Opciones gráficas avanzadas: HW Vertex Transform (GPU), mipmaps, relación de aspecto, intensidad bloom, gamma y dithering. */
+    public static native void setGraphicsExtra(
+            boolean hwVtx, boolean mipmaps, int aspectMode,
+            int bloomStrength, int gammaPercent, boolean dither);
+
+    /** Configuracion widescreen en vivo (aspectMode: 0=16:9, 1=Completa, 2=4:3; horPlus; fovPercent: 85..125). */
+    public static native void setWidescreenConfig(int aspectMode, boolean horPlus, int fovPercent);
+
     /** Modulo integrado MC2HOOK (jtxredline/mc2hook adaptado nativamente a ARM64). */
     public static native void setMc2HookConfig(
             boolean enabled, boolean openSpy, boolean multiDat,
@@ -100,6 +111,15 @@ public final class Native {
             int shadowPercent, boolean bodyShader, int drawDistPercent,
             boolean menuScrollFix, boolean burnoutFpsFix, boolean manualReverse,
             boolean expandWorld, int timeWarpPercent, int gravityDeci);
+
+    /** Trucos integrados MC2 PC y trainer en vivo (mascaras de bits + entorno en proxima carga). */
+    public static native void setCheatsConfig(
+            int builtinMask, int trainerMask,
+            float aiDiff, float gameSpeed, float nitroMult,
+            int trafficDensity, int pedDensity, int timeOfDay, int weather);
+
+    /** Dispara acciones puntuales de trucos/trainer (1=saltar coche, 2=recargar NOS+slip, 3=reset). */
+    public static native void triggerCheatAction(int actionId);
 
     /** Libera todas las teclas que pudieran haber quedado pulsadas. */
     public static native void resetInput();
@@ -139,6 +159,15 @@ public final class Native {
      * @return numero total de descriptores registrados
      */
     public static native int registerDataFd(String relativePath, int fd, long size);
+
+    /** Registra un descriptor SAF/archivo marcando si proviene de un mod activo (isMod=true). */
+    public static native int registerDataFdEx(String relativePath, int fd, long size, boolean isMod);
+
+    /** Configura el directorio de logs persistentes de sesion/crash (files/mc2/logs). */
+    public static native void setLogDir(String logDirPath);
+
+    /** Fuerza el volcado inmediato del buffer circular de sesion a disco. */
+    public static native void flushSessionLog();
 
     /** Libera todos los descriptores SAF (al cambiar de carpeta o al apagar). */
     public static native void clearDataFds();

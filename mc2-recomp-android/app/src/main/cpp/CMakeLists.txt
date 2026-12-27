@@ -26,7 +26,8 @@ target_include_directories(mc2rt PRIVATE
         "${MC2_PC_ROOT}/src"
         "${MC2_PC_ROOT}/recomp/gen")
 
-target_compile_options(mc2rt PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_compile_options(mc2rt PRIVATE -Wall -Wextra -Wno-unused-parameter -fno-stack-protector -fno-math-errno -fomit-frame-pointer)
+target_link_options(mc2rt PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--icf=safe" "-Wl,-O3")
 
 find_library(log-lib log)
 find_library(android-lib android)
