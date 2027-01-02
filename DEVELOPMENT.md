@@ -15,7 +15,6 @@ PMC2Android/
 │   ├── src/                     ← pc_runtime.c, pc_runtime.h, mc2_dmusic.h, pc_imports_table.inc
 │   ├── recomp/gen/              ← 48 unidades C recompiladas de mc2.exe
 │   ├── game_files/              ← mc2_pc.xbe, mc2_pc_analysis.json, pe_imports.json
-│   ├── pipeline/                ← Desensamblado, ABI y símbolos de referencia
 │   ├── scripts/                 ← build_arm64.py, gen_pc_bridge.py, pe_to_xbe.py
 │   └── third_party/ffmpeg_arm64/← Cabeceras y librerías estáticas FFmpeg ARM64
 └── mc2-recomp-android/          ← Proyecto Android Studio / Gradle

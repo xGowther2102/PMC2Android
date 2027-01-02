@@ -436,11 +436,11 @@ public final class GameConfig {
         }
         if (effective == PRESET_LOW) {
             renderer = RENDERER_GLES3;
-            scalePercent = 80;
+            scalePercent = 75;
             fpsCap = 60;
             vsync = true;
             linearFilter = true;
-            anisoLevel = 4;
+            anisoLevel = 0;
             depth24 = false;
             fogEnabled = true;
             msaaSamples = 0;

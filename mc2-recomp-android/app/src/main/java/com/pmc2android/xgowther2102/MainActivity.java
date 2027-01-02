@@ -20,6 +20,7 @@ import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.provider.Settings;
 import android.text.TextUtils;
+import android.text.method.LinkMovementMethod;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.DisplayCutout;
@@ -164,6 +165,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        getWindow().getDecorView().setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
         CrashReporter.installUncaughtHandler(this);
         PortDebug.life("MainActivity.onCreate · UI v2");
         cfg = GameConfig.load(this);
@@ -999,77 +1001,127 @@ public class MainActivity extends Activity {
         if (settingsCat == 0) {
             addGlossaryBar(settingsDetailCol, GraphicsGlossary.CAT_GFX,
                 t("Calidad visual del backend D3D9 → GLES 3.0.", "Visual quality for D3D9 → GLES 3.0 backend."));
-            addChoiceRow(settingsDetailCol, t("Perfil rápido", "Graphics preset"), null,
+            addChoiceRow(settingsDetailCol, t("Perfil rápido", "Graphics preset"),
+                t("Ajuste automático según tu GPU; cambiar una opción pasa a Personalizado.",
+                  "Auto-tunes options for your GPU tier; changing any setting switches to Custom."),
                 new String[]{ t("Rec.", "Rec."), t("Bajos", "Low"), t("Medios", "Mid"), t("Alto", "High"), t("Pers.", "Custom") },
                 cfg.gfxPreset, idx -> {
                     cfg.applyPreset(this, idx);
                     cfg.save(this);
                     renderSettingsDetail(false);
                 });
-            addChoiceRow(settingsDetailCol, t("Backend", "Renderer"), null,
+            addChoiceRow(settingsDetailCol, t("Backend", "Renderer"),
+                t("GLES 3.0 habilita MSAA y escala >100%. Usa GLES 2.0 si tu GPU presenta pantalla negra o fallos de FBO.",
+                  "GLES 3.0 enables MSAA and >100% scale. Use GLES 2.0 if your GPU shows a black screen or FBO glitches."),
                 new String[]{ "GLES 3.0", "GLES 2.0" },
                 cfg.renderer, idx -> { cfg.renderer = idx; cfg.gfxPreset = GameConfig.PRESET_CUSTOM; cfg.save(this); });
             addSeekRow(settingsDetailCol, t("Escala de resolución", "Resolution scale"),
+                t("70-80% sube FPS en gamas bajas (Mali-G52); 100% es nativa; >100% supersampling en GLES 3.0.",
+                  "70-80% boosts FPS on entry GPUs (Mali-G52); 100% is native; >100% supersamples on GLES 3.0."),
                 cfg.scalePercent, 50, 200, 10, "%", val -> {
                     cfg.scalePercent = val; cfg.gfxPreset = GameConfig.PRESET_CUSTOM; cfg.save(this);
                 });
-            addChoiceRow(settingsDetailCol, t("Relación de aspecto", "Aspect ratio"), null,
+            addChoiceRow(settingsDetailCol, t("Relación de aspecto", "Aspect ratio"),
+                t("Encuadre de la imagen en pantalla: 16:9 estándar, Completa (20:9/ultrawide) o 4:3 clásico.",
+                  "Screen framing: standard 16:9, Fullscreen (20:9/ultrawide) or classic 4:3."),
                 new String[]{ "16:9", t("Completa", "Fullscreen"), "4:3" },
                 Math.max(0, Math.min(2, cfg.aspectMode)), idx -> { cfg.aspectMode = idx; cfg.save(this); });
             addChoiceRow(settingsDetailCol, t("Widescreen Hor+ (3D)", "Widescreen Hor+ (3D)"),
                 t("Evita estirar coches y ruedas en 16:9 / 20:9", "Prevents stretched cars/wheels on 16:9 / 20:9"),
                 new String[]{ "OFF", "ON" },
                 cfg.widescreenFix ? 1 : 0, idx -> { cfg.widescreenFix = idx == 1; cfg.save(this); });
-            addSeekRow(settingsDetailCol, "FOV 3D", cfg.widescreenFov, 85, 125, 5, "%", val -> {
-                cfg.widescreenFov = val; cfg.save(this);
-            });
-            addChoiceRow(settingsDetailCol, "MSAA", t("Suavizado geométrico FBO offscreen", "Offscreen FBO edge AA"),
+            addSeekRow(settingsDetailCol, "FOV 3D",
+                t("Campo de visión horizontal de la cámara. Más alto amplía los lados sin deformar la cabina.",
+                  "Horizontal camera field of view. Higher widens peripheral view without stretching the car."),
+                cfg.widescreenFov, 85, 125, 5, "%", val -> {
+                    cfg.widescreenFov = val; cfg.save(this);
+                });
+            addChoiceRow(settingsDetailCol, "MSAA",
+                t("Suavizado geométrico por FBO offscreen (solo GLES 3.0). Coste medio-alto en GPU.",
+                  "Offscreen FBO geometric anti-aliasing (GLES 3.0 only). Medium-high GPU cost."),
                 new String[]{ "OFF", "2×", "4×" },
                 cfg.msaaSamples == 4 ? 2 : (cfg.msaaSamples == 2 ? 1 : 0), idx -> {
                     cfg.msaaSamples = (idx == 2 ? 4 : (idx == 1 ? 2 : 0));
                     cfg.gfxPreset = GameConfig.PRESET_CUSTOM; cfg.save(this);
                 });
-            addChoiceRow(settingsDetailCol, "FXAA", null, new String[]{ "OFF", "ON" },
+            addChoiceRow(settingsDetailCol, "FXAA",
+                t("Suavizado ligero por post-proceso; elimina bordes dentados con mínimo impacto en FPS.",
+                  "Lightweight post-process AA; softens jagged edges with minimal FPS cost."),
+                new String[]{ "OFF", "ON" },
                 cfg.fxaaEnabled ? 1 : 0, idx -> { cfg.fxaaEnabled = idx == 1; cfg.gfxPreset = GameConfig.PRESET_CUSTOM; cfg.save(this); });
-            addChoiceRow(settingsDetailCol, "Bloom", null, new String[]{ "OFF", "ON" },
+            addChoiceRow(settingsDetailCol, "Bloom",
+                t("Halo luminoso en faros y neón nocturno. Desactívalo en GPUs de entrada para ganar FPS.",
+                  "Glow halo on headlights and night neon. Disable on entry GPUs to gain FPS."),
+                new String[]{ "OFF", "ON" },
                 cfg.bloomEnabled ? 1 : 0, idx -> { cfg.bloomEnabled = idx == 1; cfg.gfxPreset = GameConfig.PRESET_CUSTOM; cfg.save(this); });
             addSeekRow(settingsDetailCol, t("Intensidad Bloom", "Bloom strength"),
+                t("Controla el brillo del halo de luces cuando Bloom está activo.",
+                  "Controls headlight and neon glow intensity when Bloom is enabled."),
                 cfg.bloomStrength, 10, 100, 5, "%", val -> { cfg.bloomStrength = val; cfg.save(this); });
-            addChoiceRow(settingsDetailCol, t("Filtrado anisotrópico", "Anisotropic filtering"), null,
+            addChoiceRow(settingsDetailCol, t("Filtrado anisotrópico", "Anisotropic filtering"),
+                t("Mantiene nítido el asfalto a lo lejos y en ángulos bajos; OFF ahorra ancho de banda en Mali.",
+                  "Keeps distant road textures sharp at low angles; OFF saves memory bandwidth on Mali."),
                 new String[]{ "OFF", "4×", "8×", "16×" },
                 cfg.anisoLevel >= 16 ? 3 : (cfg.anisoLevel >= 8 ? 2 : (cfg.anisoLevel >= 4 ? 1 : 0)), idx -> {
                     cfg.anisoLevel = idx == 3 ? 16 : (idx == 2 ? 8 : (idx == 1 ? 4 : 0));
                     cfg.gfxPreset = GameConfig.PRESET_CUSTOM; cfg.save(this);
                 });
-            addChoiceRow(settingsDetailCol, "Mipmaps", null, new String[]{ "OFF", "ON" },
+            addChoiceRow(settingsDetailCol, "Mipmaps",
+                t("Reduce el parpadeo de texturas lejanas y mejora caché de GPU; consume un poco más de VRAM.",
+                  "Reduces shimmering on distant textures and aids GPU cache; uses slightly more VRAM."),
+                new String[]{ "OFF", "ON" },
                 cfg.mipmapsEnabled ? 1 : 0, idx -> { cfg.mipmapsEnabled = idx == 1; cfg.gfxPreset = GameConfig.PRESET_CUSTOM; cfg.save(this); });
-            addChoiceRow(settingsDetailCol, t("Filtro lineal", "Linear filter"), null, new String[]{ "OFF", "ON" },
+            addChoiceRow(settingsDetailCol, t("Filtro lineal", "Linear filter"),
+                t("Suaviza las texturas (bilineal). OFF da aspecto pixelado retro.",
+                  "Smooths textures (bilinear). OFF gives a sharp pixelated retro look."),
+                new String[]{ "OFF", "ON" },
                 cfg.linearFilter ? 1 : 0, idx -> { cfg.linearFilter = idx == 1; cfg.save(this); });
-            addChoiceRow(settingsDetailCol, t("Niebla atmosférica", "Atmospheric fog"), null, new String[]{ "OFF", "ON" },
+            addChoiceRow(settingsDetailCol, t("Niebla atmosférica", "Atmospheric fog"),
+                t("Niebla original de MC2 que da profundidad nocturna y oculta el horizonte.",
+                  "Original MC2 fog adding night depth and blending distant horizon pop-in."),
+                new String[]{ "OFF", "ON" },
                 cfg.fogEnabled ? 1 : 0, idx -> { cfg.fogEnabled = idx == 1; cfg.save(this); });
-            addChoiceRow(settingsDetailCol, t("Nitidez nocturna", "Night enhance"), null, new String[]{ "OFF", "ON" },
+            addChoiceRow(settingsDetailCol, t("Nitidez nocturna", "Night enhance"),
+                t("Realza contraste y saturación en calles oscuras mediante post-proceso.",
+                  "Boosts contrast and saturation on dark streets via post-processing."),
+                new String[]{ "OFF", "ON" },
                 cfg.nightEnhance ? 1 : 0, idx -> { cfg.nightEnhance = idx == 1; cfg.save(this); });
-            addSeekRow(settingsDetailCol, "Gamma", cfg.gammaPercent, 80, 130, 5, "%", val -> {
-                cfg.gammaPercent = val; cfg.save(this);
-            });
-            addChoiceRow(settingsDetailCol, "Depth 24-bit", null, new String[]{ "16-bit", "24-bit" },
+            addSeekRow(settingsDetailCol, "Gamma",
+                t("Ajusta el brillo global de la imagen (100% = neutro).",
+                  "Adjusts overall image brightness (100% = neutral)."),
+                cfg.gammaPercent, 80, 130, 5, "%", val -> {
+                    cfg.gammaPercent = val; cfg.save(this);
+                });
+            addChoiceRow(settingsDetailCol, "Depth 24-bit",
+                t("Z-buffer más preciso para evitar parpadeo en superficies lejanas; 16-bit es más ligero.",
+                  "Higher-precision Z-buffer to prevent distant z-fighting; 16-bit is lighter."),
+                new String[]{ "16-bit", "24-bit" },
                 cfg.depth24 ? 1 : 0, idx -> { cfg.depth24 = idx == 1; cfg.save(this); });
-            addChoiceRow(settingsDetailCol, "Dither", null, new String[]{ "OFF", "ON" },
+            addChoiceRow(settingsDetailCol, "Dither",
+                t("Atenúa bandas de color en cielos y sombras oscuras.",
+                  "Reduces color banding in dark skies and gradients."),
+                new String[]{ "OFF", "ON" },
                 cfg.ditherEnabled ? 1 : 0, idx -> { cfg.ditherEnabled = idx == 1; cfg.save(this); });
         } else if (settingsCat == 1) {
             addGlossaryBar(settingsDetailCol, GraphicsGlossary.CAT_PERF,
                 t("Control de cuadros, GPU transform y flags de arranque.", "Frame pacing, GPU vertex transform and launch flags."));
-            addChoiceRow(settingsDetailCol, t("Límite FPS", "FPS cap"), null,
+            addChoiceRow(settingsDetailCol, t("Límite FPS", "FPS cap"),
+                t("30 FPS ofrece ritmo estable y menor calor en gamas bajas; 60 FPS es la velocidad ideal de MC2.",
+                  "30 FPS gives steady pacing and lower heat on entry devices; 60 FPS is ideal for MC2."),
                 new String[]{ "30", "60", "90", "120", t("Libre", "Free") },
                 cfg.fpsCap == 30 ? 0 : (cfg.fpsCap == 60 ? 1 : (cfg.fpsCap == 90 ? 2 : (cfg.fpsCap == 120 ? 3 : 4))),
                 idx -> {
                     cfg.fpsCap = idx == 0 ? 30 : (idx == 1 ? 60 : (idx == 2 ? 90 : (idx == 3 ? 120 : 0)));
                     cfg.save(this);
                 });
-            addChoiceRow(settingsDetailCol, "VSync", null, new String[]{ "OFF", "ON" },
+            addChoiceRow(settingsDetailCol, "VSync",
+                t("Sincroniza cuadros con el refresco de pantalla para evitar tearing y estabilizar 30/60 FPS.",
+                  "Syncs frames with display refresh to eliminate tearing and lock 30/60 FPS pacing."),
+                new String[]{ "OFF", "ON" },
                 cfg.vsync ? 1 : 0, idx -> { cfg.vsync = idx == 1; cfg.save(this); });
             addChoiceRow(settingsDetailCol, "HW Vertex Transform",
-                t("Vértices estáticos procesados en GPU (GLES 3.0)", "Static world vertices transformed on GPU (GLES 3.0)"),
+                t("Vértices estáticos procesados en GPU (GLES 3.0). Reduce carga de CPU; desactívalo si ves geometría corrupta.",
+                  "Static world vertices transformed on GPU (GLES 3.0). Offloads CPU; disable if geometry glitches."),
                 new String[]{ "OFF", "ON" }, cfg.hwVertexTransform ? 1 : 0,
                 idx -> { cfg.hwVertexTransform = idx == 1; cfg.gfxPreset = GameConfig.PRESET_CUSTOM; cfg.save(this); });
             addActionRow(settingsDetailCol,
@@ -1080,47 +1132,81 @@ public class MainActivity extends Activity {
         } else if (settingsCat == 2) {
             addGlossaryBar(settingsDetailCol, GraphicsGlossary.CAT_HOOK,
                 t("Adaptación nativa ARM64 de jtxredline/mc2hook.", "Native ARM64 adaptation of jtxredline/mc2hook."));
-            addChoiceRow(settingsDetailCol, t("Activar MC2HOOK", "Enable MC2HOOK"), null,
+            addChoiceRow(settingsDetailCol, t("Activar MC2HOOK", "Enable MC2HOOK"),
+                t("Habilita parches comunitarios opcionales (reflejos, física, distancia de dibujado, OpenSpy).",
+                  "Enables optional community patches (reflections, physics, draw distance, OpenSpy)."),
                 new String[]{ "OFF", "ON" }, cfg.mc2hEnabled ? 1 : 0,
                 idx -> { cfg.mc2hEnabled = idx == 1; cfg.save(this); renderSettingsDetail(false); });
             if (cfg.mc2hEnabled) {
-                addChoiceRow(settingsDetailCol, "OpenSpy", t("Multijugador comunitario", "Community multiplayer"),
+                addChoiceRow(settingsDetailCol, "OpenSpy", t("Multijugador comunitario alternativo a GameSpy.", "Community multiplayer replacement for GameSpy."),
                     new String[]{ "OFF", "ON" }, cfg.mc2hOpenSpy ? 1 : 0,
                     idx -> { cfg.mc2hOpenSpy = idx == 1; cfg.save(this); });
-                addChoiceRow(settingsDetailCol, "Multi-DAT", null, new String[]{ "OFF", "ON" },
+                addChoiceRow(settingsDetailCol, "Multi-DAT",
+                    t("Monta paquetes .dat extra desde la carpeta de datos/mods.",
+                      "Mounts extra .dat archives from the game data/mods folder."),
+                    new String[]{ "OFF", "ON" },
                     cfg.mc2hMultiDat ? 1 : 0, idx -> { cfg.mc2hMultiDat = idx == 1; cfg.save(this); });
-                addChoiceRow(settingsDetailCol, t("Resolución reflejos", "Reflection res"), null,
+                addChoiceRow(settingsDetailCol, t("Resolución reflejos", "Reflection res"),
+                    t("Nitidez del cubemap reflejado en la carrocería; 512/1024 exigen más GPU.",
+                      "Sharpness of car body reflection cubemap; 512/1024 require more GPU power."),
                     new String[]{ "128", "256", "512", "1024" },
                     cfg.mc2hReflectionRes == 128 ? 0 : (cfg.mc2hReflectionRes == 256 ? 1 : (cfg.mc2hReflectionRes == 1024 ? 3 : 2)),
                     idx -> {
                         cfg.mc2hReflectionRes = idx == 0 ? 128 : (idx == 1 ? 256 : (idx == 3 ? 1024 : 512));
                         cfg.save(this);
                     });
-                addChoiceRow(settingsDetailCol, t("Reflejos sin salto", "No-skip reflections"), null,
+                addChoiceRow(settingsDetailCol, t("Reflejos sin salto", "No-skip reflections"),
+                    t("Actualiza los reflejos cada cuadro en lugar de intercalar; más fluido pero más pesado.",
+                      "Updates reflections every frame instead of skipping frames; smoother but heavier."),
                     new String[]{ "OFF", "ON" }, cfg.mc2hReflNoSkip ? 1 : 0,
                     idx -> { cfg.mc2hReflNoSkip = idx == 1; cfg.save(this); });
-                addChoiceRow(settingsDetailCol, t("Modelos IA jugador", "AI player models"), null,
+                addChoiceRow(settingsDetailCol, t("Modelos IA jugador", "AI player models"),
+                    t("Permite usar los modelos de alta calidad del jugador en rivales de IA.",
+                      "Allows higher-detail player car models on AI rivals."),
                     new String[]{ "OFF", "ON" }, cfg.mc2hAiPlayerModels ? 1 : 0,
                     idx -> { cfg.mc2hAiPlayerModels = idx == 1; cfg.save(this); });
                 addSeekRow(settingsDetailCol, t("Escala sombras", "Shadow scale"),
+                    t("Intensidad y densidad de la sombra proyectada bajo los coches (50% = original).",
+                      "Darkness and density of cast car shadows (50% = original)."),
                     cfg.mc2hShadowPercent, 50, 150, 10, "%", val -> { cfg.mc2hShadowPercent = val; cfg.save(this); });
-                addChoiceRow(settingsDetailCol, "Body Shader", null, new String[]{ "OFF", "ON" },
+                addChoiceRow(settingsDetailCol, "Body Shader",
+                    t("Aplica sombreado especular mejorado en carrocerías (experimental).",
+                      "Applies enhanced specular shading on car bodies (experimental)."),
+                    new String[]{ "OFF", "ON" },
                     cfg.mc2hBodyShader ? 1 : 0, idx -> { cfg.mc2hBodyShader = idx == 1; cfg.save(this); });
                 addSeekRow(settingsDetailCol, t("Distancia de dibujado", "Draw distance"),
+                    t("Multiplica el alcance de edificios y escenario (100% = original; mayor baja FPS).",
+                      "Multiplies building and scenery draw distance (100% = original; higher lowers FPS)."),
                     cfg.mc2hDrawDistPercent, 100, 250, 10, "%", val -> { cfg.mc2hDrawDistPercent = val; cfg.save(this); });
-                addChoiceRow(settingsDetailCol, "Menu Scroll Fix", null, new String[]{ "OFF", "ON" },
+                addChoiceRow(settingsDetailCol, "Menu Scroll Fix",
+                    t("Corrige desplazamiento acelerado en listas de menús a 60+ FPS.",
+                      "Fixes overly fast menu list scrolling at 60+ FPS."),
+                    new String[]{ "OFF", "ON" },
                     cfg.mc2hMenuScrollFix ? 1 : 0, idx -> { cfg.mc2hMenuScrollFix = idx == 1; cfg.save(this); });
-                addChoiceRow(settingsDetailCol, "Burnout 60 FPS Fix", null, new String[]{ "OFF", "ON" },
+                addChoiceRow(settingsDetailCol, "Burnout 60 FPS Fix",
+                    t("Ajusta física de quemar rueda y salida para funcionar igual a 60 FPS.",
+                      "Compensates burnout launch physics to behave properly at 60 FPS."),
+                    new String[]{ "OFF", "ON" },
                     cfg.mc2hBurnoutFpsFix ? 1 : 0, idx -> { cfg.mc2hBurnoutFpsFix = idx == 1; cfg.save(this); });
-                addChoiceRow(settingsDetailCol, t("Reversa manual", "Manual reverse"), null, new String[]{ "OFF", "ON" },
+                addChoiceRow(settingsDetailCol, t("Reversa manual", "Manual reverse"),
+                    t("Evita entrar en marcha atrás automáticamente al mantener freno detenido.",
+                      "Prevents automatic reverse shifting when holding brake at a standstill."),
+                    new String[]{ "OFF", "ON" },
                     cfg.mc2hManualReverse ? 1 : 0, idx -> { cfg.mc2hManualReverse = idx == 1; cfg.save(this); });
-                addChoiceRow(settingsDetailCol, t("Expandir mundo", "Expand world"), null, new String[]{ "OFF", "ON" },
+                addChoiceRow(settingsDetailCol, t("Expandir mundo", "Expand world"),
+                    t("Amplía límites del mapa fuera de las zonas habituales.",
+                      "Expands map boundaries beyond standard roam limits."),
+                    new String[]{ "OFF", "ON" },
                     cfg.mc2hExpandWorld ? 1 : 0, idx -> { cfg.mc2hExpandWorld = idx == 1; cfg.save(this); });
-                addChoiceRow(settingsDetailCol, "Time Warp", null,
+                addChoiceRow(settingsDetailCol, "Time Warp",
+                    t("Velocidad global de la simulación (100% = normal; 50% cámara lenta).",
+                      "Global simulation speed (100% = normal; 50% slow motion)."),
                     new String[]{ "50%", "100%", "125%", "150%" },
                     cfg.mc2hTimeWarpPercent == 50 ? 0 : (cfg.mc2hTimeWarpPercent == 125 ? 2 : (cfg.mc2hTimeWarpPercent == 150 ? 3 : 1)),
                     idx -> { cfg.mc2hTimeWarpPercent = idx == 0 ? 50 : (idx == 2 ? 125 : (idx == 3 ? 150 : 100)); cfg.save(this); });
-                addChoiceRow(settingsDetailCol, t("Gravedad", "Gravity"), null,
+                addChoiceRow(settingsDetailCol, t("Gravedad", "Gravity"),
+                    t("Gravedad física (-9.8 = Tierra; -4.0 baja gravedad; -13.5 más peso).",
+                      "Physics gravity (-9.8 = Earth; -4.0 low gravity; -13.5 heavier feel)."),
                     new String[]{ "-6.5", "-9.8", "-13.5", "-4.0" },
                     cfg.mc2hGravityDeci == -65 ? 0 : (cfg.mc2hGravityDeci == -135 ? 2 : (cfg.mc2hGravityDeci == -40 ? 3 : 1)),
                     idx -> { cfg.mc2hGravityDeci = idx == 0 ? -65 : (idx == 2 ? -135 : (idx == 3 ? -40 : -98)); cfg.save(this); });
@@ -1128,13 +1214,19 @@ public class MainActivity extends Activity {
         } else if (settingsCat == 3) {
             addGlossaryBar(settingsDetailCol, GraphicsGlossary.CAT_PERF,
                 t("Telemetría en pantalla durante la partida.", "On-screen telemetry during gameplay."));
-            addChoiceRow(settingsDetailCol, t("Barra FPS en juego", "In-game FPS bar"), null,
+            addChoiceRow(settingsDetailCol, t("Barra FPS en juego", "In-game FPS bar"),
+                t("Muestra el monitor compacto de rendimiento sobre el juego.",
+                  "Displays the compact performance monitor overlay during gameplay."),
                 new String[]{ "OFF", "ON" }, cfg.showFpsCounter ? 1 : 0,
                 idx -> { cfg.showFpsCounter = idx == 1; cfg.save(this); });
-            addChoiceRow(settingsDetailCol, t("Estilo", "Style"), null,
+            addChoiceRow(settingsDetailCol, t("Estilo", "Style"),
+                t("FPS = solo cuadros; COMP = compacto en línea; FULL = detalle CPU/GPU/RAM/temp.",
+                  "FPS = framerate only; COMP = compact inline; FULL = full CPU/GPU/RAM/temp."),
                 new String[]{ "FPS", "COMP", "FULL" },
                 cfg.perfStyle, idx -> { cfg.perfStyle = idx; cfg.save(this); });
-            addChoiceRow(settingsDetailCol, t("Posición", "Position"), null,
+            addChoiceRow(settingsDetailCol, t("Posición", "Position"),
+                t("Ubicación horizontal de la barra en la parte superior.",
+                  "Horizontal anchor for the telemetry bar at the top edge."),
                 new String[]{ t("Izquierda", "Left"), t("Centro", "Center"), t("Derecha", "Right") },
                 cfg.perfPos == GameConfig.PERF_POS_TOP_LEFT ? 0
                     : (cfg.perfPos == GameConfig.PERF_POS_TOP_RIGHT ? 2 : 1),
@@ -1143,31 +1235,53 @@ public class MainActivity extends Activity {
                         : (idx == 2 ? GameConfig.PERF_POS_TOP_RIGHT : GameConfig.PERF_POS_TOP_CENTER);
                     cfg.save(this);
                 });
-            addChoiceRow(settingsDetailCol, t("Tamaño de texto", "Text size"), null,
+            addChoiceRow(settingsDetailCol, t("Tamaño de texto", "Text size"),
+                t("Escala tipográfica del contador de métricas.",
+                  "Font scale for the metrics readout."),
                 new String[]{ t("Pequeño", "Small"), "Normal", t("Grande", "Large") },
                 cfg.perfTextSize, idx -> { cfg.perfTextSize = idx; cfg.save(this); });
             addSeekRow(settingsDetailCol, t("Opacidad de fondo", "Background opacity"),
+                t("Transparencia de la pastilla detrás de los números (0% = sin fondo).",
+                  "Transparency of the pill behind metric values (0% = transparent)."),
                 cfg.perfBgOpacity, 0, 100, 5, "%", val -> { cfg.perfBgOpacity = val; cfg.save(this); });
-            addChoiceRow(settingsDetailCol, "CPU", null, new String[]{ "OFF", "ON" },
+            addChoiceRow(settingsDetailCol, "CPU",
+                t("Incluye uso aproximado y tiempo de cuadro en CPU.",
+                  "Includes approximate CPU load and frame CPU time."),
+                new String[]{ "OFF", "ON" },
                 cfg.perfShowCpu ? 1 : 0, idx -> { cfg.perfShowCpu = idx == 1; cfg.save(this); });
-            addChoiceRow(settingsDetailCol, "GPU", null, new String[]{ "OFF", "ON" },
+            addChoiceRow(settingsDetailCol, "GPU",
+                t("Muestra ms reales de GPU si el driver soporta disjoint_timer_query.",
+                  "Shows real GPU ms when the driver supports disjoint_timer_query."),
+                new String[]{ "OFF", "ON" },
                 cfg.perfShowGpu ? 1 : 0, idx -> { cfg.perfShowGpu = idx == 1; cfg.save(this); });
-            addChoiceRow(settingsDetailCol, "RAM", null, new String[]{ "OFF", "ON" },
+            addChoiceRow(settingsDetailCol, "RAM",
+                t("Muestra memoria utilizada por el proceso del juego.",
+                  "Shows memory usage for the game process."),
+                new String[]{ "OFF", "ON" },
                 cfg.perfShowRam ? 1 : 0, idx -> { cfg.perfShowRam = idx == 1; cfg.save(this); });
-            addChoiceRow(settingsDetailCol, t("Temperatura", "Temperature"), null, new String[]{ "OFF", "ON" },
+            addChoiceRow(settingsDetailCol, t("Temperatura", "Temperature"),
+                t("Muestra temperatura térmica de batería/SoC para detectar throttling.",
+                  "Shows battery/SoC temperature to spot thermal throttling."),
+                new String[]{ "OFF", "ON" },
                 cfg.perfShowTemp ? 1 : 0, idx -> { cfg.perfShowTemp = idx == 1; cfg.save(this); });
-            addChoiceRow(settingsDetailCol, t("Overlay Debug / Logs", "Debug / Logs overlay"), null,
+            addChoiceRow(settingsDetailCol, t("Overlay Debug / Logs", "Debug / Logs overlay"),
+                t("Panel en vivo con eventos nativos y errores (solo para diagnóstico).",
+                  "Live panel showing native events and errors (for troubleshooting)."),
                 new String[]{ "OFF", "ON" }, cfg.debugOverlay ? 1 : 0,
                 idx -> { cfg.debugOverlay = idx == 1; cfg.save(this); });
         } else {
             // SISTEMA (fixed per template)
-            addChoiceRow(settingsDetailCol, t("Idioma", "Language"), null,
+            addChoiceRow(settingsDetailCol, t("Idioma", "Language"),
+                t("Idioma de la interfaz del launcher y menús rápidos.",
+                  "Language for the launcher UI and in-game quick menus."),
                 new String[]{ "Auto", "ES", "EN" }, cfg.appLanguage, idx -> {
                     cfg.appLanguage = idx;
                     cfg.save(this);
                     buildUi();
                 });
-            addChoiceRow(settingsDetailCol, t("Tema visual", "UI Theme"), null,
+            addChoiceRow(settingsDetailCol, t("Tema visual", "UI Theme"),
+                t("Paleta de colores del launcher y el menú in-game.",
+                  "Color palette for the launcher and in-game overlay."),
                 new String[]{ "L.A. Midnight", "Paris Noir", "Tokyo Drift", "Mono" },
                 Mc2Theme.ID_PARIS_NOIR.equals(cfg.uiTheme) ? 1
                     : (Mc2Theme.ID_TOKYO_NEON.equals(cfg.uiTheme) ? 2
@@ -1179,31 +1293,41 @@ public class MainActivity extends Activity {
                     cfg.save(this);
                     buildUi();
                 });
-            addChoiceRow(settingsDetailCol, t("Estilo de inicio", "Home layout"), null,
+            addChoiceRow(settingsDetailCol, t("Estilo de inicio", "Home layout"),
+                t("Distribución de la pestaña JUGAR: Split (2 columnas) o Hero (portada amplia).",
+                  "PLAY tab layout: Split (2 columns) or Hero (wide showcase)."),
                 new String[]{ "Split", "Hero" },
                 "hero".equals(cfg.homeStyle) ? 1 : 0, idx -> {
                     cfg.homeStyle = (idx == 1) ? "hero" : "split";
                     cfg.save(this);
                 });
-            addChoiceRow(settingsDetailCol, t("Música del menú (BGM)", "Menu music (BGM)"), null,
+            addChoiceRow(settingsDetailCol, t("Música del menú (BGM)", "Menu music (BGM)"),
+                t("Reproduce la pista del menú principal mientras estás en el launcher.",
+                  "Plays the main menu track while browsing the launcher."),
                 new String[]{ "OFF", "ON" }, cfg.bgmEnabled ? 1 : 0, idx -> {
                     cfg.bgmEnabled = idx == 1;
                     cfg.save(this);
                     MenuBgmPlayer.setEnabled(this, cfg.bgmEnabled);
                 });
             addSeekRow(settingsDetailCol, t("Volumen BGM", "BGM volume"),
+                t("Nivel de volumen de la música de fondo del launcher.",
+                  "Volume level for the launcher background music."),
                 cfg.bgmVol, 0, 100, 5, "%", val -> {
                     cfg.bgmVol = val;
                     cfg.save(this);
                     MenuBgmPlayer.setVolumePercent(this, val);
                 });
-            addChoiceRow(settingsDetailCol, t("Sonidos de UI (SFX)", "UI sound effects"), null,
+            addChoiceRow(settingsDetailCol, t("Sonidos de UI (SFX)", "UI sound effects"),
+                t("Efectos sonoros al cambiar pestañas, toggles y confirmar opciones.",
+                  "Sound feedback when switching tabs, toggles and confirming actions."),
                 new String[]{ "OFF", "ON" }, cfg.uiSfx ? 1 : 0, idx -> {
                     cfg.uiSfx = idx == 1;
                     cfg.save(this);
                     UiSfxPlayer.setEnabled(this, cfg.uiSfx);
                 });
-            addChoiceRow(settingsDetailCol, t("Lado menú in-game", "In-game menu side"), null,
+            addChoiceRow(settingsDetailCol, t("Lado menú in-game", "In-game menu side"),
+                t("Borde donde aparece el Back Dock / Quick Menu al pulsar MENU.",
+                  "Screen edge where the Back Dock / Quick Menu opens on MENU press."),
                 new String[]{ t("Izquierda", "Left"), t("Derecha", "Right") },
                 "right".equals(cfg.qmSide) ? 1 : 0, idx -> {
                     cfg.qmSide = (idx == 1) ? "right" : "left";
@@ -1261,7 +1385,9 @@ public class MainActivity extends Activity {
         refreshPadListInPlace();
 
         left.addView(th.sectionHeader(this, t("VELOCITY · CONTROL TÁCTIL", "VELOCITY · TOUCH CONTROLS")));
-        addChoiceRow(left, t("Plantilla virtual", "Virtual template"), null,
+        addChoiceRow(left, t("Plantilla virtual", "Virtual template"),
+            t("Estilo visual y distribución de botones táctiles en pantalla.",
+              "Visual style and layout for on-screen touch controls."),
             new String[]{ "Velocity", "Xbox", "PS", "Switch" },
             VelocityPadView.TPL_XBOX.equals(cfg.padTemplate) ? 1
                 : (VelocityPadView.TPL_PS.equals(cfg.padTemplate) ? 2
@@ -1273,14 +1399,18 @@ public class MainActivity extends Activity {
                 cfg.save(this);
                 updatePromptBadgesInPlace();
             });
-        addChoiceRow(left, t("Modo dirección", "Steering mode"), null,
+        addChoiceRow(left, t("Modo dirección", "Steering mode"),
+            t("Elige entre joystick analógico táctil o flechas izquierda/derecha.",
+              "Choose between virtual analog stick or left/right arrow buttons."),
             new String[]{ "Stick", t("Flechas", "Arrows") },
             cfg.touchSteerMode, idx -> {
                 cfg.touchSteerMode = idx;
                 cfg.save(this);
                 updatePromptBadgesInPlace();
             });
-        addChoiceRow(left, t("Esquema de botones", "Button layout"), null,
+        addChoiceRow(left, t("Esquema de botones", "Button layout"),
+            t("Xbox Moderno usa gatillos para acelerar/frenar; Clásico PS2 usa botones frontales.",
+              "Modern Xbox uses triggers for gas/brake; Classic PS2 uses face buttons."),
             new String[]{ t("Xbox Moderno", "Modern Xbox"), t("Clásico PS2", "Classic PS2") },
             cfg.controlScheme, idx -> {
                 cfg.controlScheme = idx;
@@ -1288,24 +1418,34 @@ public class MainActivity extends Activity {
                 updatePromptBadgesInPlace();
             });
         addSeekRow(left, t("Opacidad táctil", "Touch opacity"),
+            t("Transparencia de los controles Velocity sobre la imagen.",
+              "Transparency of the Velocity touch controls over gameplay."),
             cfg.touchOpacity, 20, 100, 5, "%", val -> {
                 cfg.touchOpacity = val;
                 cfg.save(this);
                 updatePromptBadgesInPlace();
             });
-        addChoiceRow(left, t("Stick flotante", "Floating stick"), null,
+        addChoiceRow(left, t("Stick flotante", "Floating stick"),
+            t("El joystick se centra automáticamente donde apoyas el pulgar izquierdo.",
+              "Centers the stick wherever your left thumb touches down."),
             new String[]{ "OFF", "ON" }, cfg.touchFloatingStick ? 1 : 0, idx -> {
                 cfg.touchFloatingStick = idx == 1; cfg.save(this);
             });
-        addChoiceRow(left, t("Háptica táctil", "Touch haptics"), null,
+        addChoiceRow(left, t("Háptica táctil", "Touch haptics"),
+            t("Vibración sutil al pulsar los controles virtuales.",
+              "Subtle vibration feedback when pressing touch controls."),
             new String[]{ "OFF", "ON" }, cfg.touchHaptic ? 1 : 0, idx -> {
                 cfg.touchHaptic = idx == 1; cfg.save(this);
             });
-        addChoiceRow(left, t("Ocultar MENU / EDIT", "Hide MENU / EDIT"), null,
+        addChoiceRow(left, t("Ocultar MENU / EDIT", "Hide MENU / EDIT"),
+            t("Oculta los botones rápidos superiores; podrás seguir abriendo menú con el botón Atrás.",
+              "Hides the top quick pill buttons; Back button still opens the in-game menu."),
             new String[]{ "OFF", "ON" }, cfg.touchHidePill ? 1 : 0, idx -> {
                 cfg.touchHidePill = idx == 1; cfg.save(this);
             });
-        addChoiceRow(left, t("Auto-ocultar con mando físico", "Auto-hide with gamepad"), null,
+        addChoiceRow(left, t("Auto-ocultar con mando físico", "Auto-hide with gamepad"),
+            t("Esconde los botones táctiles automáticamente al detectar un mando conectado.",
+              "Automatically hides touch controls when a physical gamepad is used."),
             new String[]{ "OFF", "ON" }, cfg.autoHideTouchOnGamepad ? 1 : 0, idx -> {
                 cfg.autoHideTouchOnGamepad = idx == 1;
                 cfg.save(this);
@@ -1347,7 +1487,9 @@ public class MainActivity extends Activity {
         left.addView(velGuideBtn, vgLp);
 
         left.addView(th.sectionHeader(this, t("AJUSTES DE MANDO FÍSICO", "GAMEPAD SETTINGS")));
-        addChoiceRow(left, t("Glifos de botones", "Button glyphs"), null,
+        addChoiceRow(left, t("Glifos de botones", "Button glyphs"),
+            t("Iconos mostrados en el launcher y ayudas según tu mando.",
+              "Button icons shown across the launcher and hints for your controller."),
             new String[]{ "AUTO", "Xbox", "PS", "Switch" },
             "xbox".equals(cfg.padPrompts) ? 1 : ("ps".equals(cfg.padPrompts) ? 2 : ("switch".equals(cfg.padPrompts) ? 3 : 0)),
             idx -> {
@@ -1356,7 +1498,9 @@ public class MainActivity extends Activity {
                 updatePromptBadgesInPlace();
                 refreshPadRemapList();
             });
-        addChoiceRow(left, t("Zona muerta stick", "Stick deadzone"), null,
+        addChoiceRow(left, t("Zona muerta stick", "Stick deadzone"),
+            t("Ignora pequeños desvíos cerca del centro para corregir drift del mando.",
+              "Ignores tiny deflections near center to compensate for stick drift."),
             new String[]{ "0%", "10%", "15%", "20%", "30%" },
             cfg.stickDeadzone == 0 ? 0 : (cfg.stickDeadzone <= 10 ? 1 : (cfg.stickDeadzone <= 15 ? 2 : (cfg.stickDeadzone <= 20 ? 3 : 4))),
             idx -> {
@@ -2339,29 +2483,59 @@ public class MainActivity extends Activity {
                 "Todos los trucos y desbloqueos granulares (Carreras, Ciudades, Vehículos, Personalización, Habilidades) se gestionan en vivo desde el menú rápido -> pestaña CHT. No bloquean ni reescriben el perfil de campaña.",
                 "All cheats and granular unlocks (Races, Cities, Vehicles, Customization, Abilities) are controlled live from the quick menu -> CHT tab. They do not block or rewrite your campaign profile."));
         } else if (infoCat == 5) {
-            infoDetailCol.addView(th.sectionHeader(this, t("NOVEDADES v0.9.2 Y PREGUNTAS FRECUENTES", "v0.9.2 CHANGES & FAQ")));
+            infoDetailCol.addView(th.sectionHeader(this, t("NOVEDADES v0.9.3 Y PREGUNTAS FRECUENTES", "v0.9.3 CHANGES & FAQ")));
+            float density = getResources().getDisplayMetrics().density;
             LinearLayout ch = filesCard(th.accent2);
-            addNote(ch, t(
-                "• Carga frontend acelerada (~2.7x) y elim. de 54 .dat innecesarios.\n"
-                + "• Mods reparados: flag is_mod, auto-pack de archivos sueltos en cache/mods_overlay.zip, soporte model/geometry/fonts y .dat/.zip.\n"
-                + "• Verificador extenso en ARCHIVOS -> DATOS SAF (mc2.exe, assets_p.dat, streams, cpvs, texture_x, .bik, DLS/SGT, userdata).\n"
-                + "• Trainer externo ampliado: Auto-reparación, Super agarre, Turbo aceleración, Boost frontal, Freno total, Ganar carrera y desbloqueos granulares de campaña.\n"
-                + "• Logging asíncrono sin impacto en FPS (mc2_session.log + mc2_crash.log + exportar/compartir .zip).",
-                "• Faster frontend load (~2.7x) and removal of 54 bogus extra .dat mounts.\n"
-                + "• Fixed mods: is_mod tagging, auto-packing loose mods into cache/mods_overlay.zip, model/geometry/fonts support, and .dat/.zip packs.\n"
-                + "• Extensive verifier under FILES -> SAF DATA (mc2.exe, assets_p.dat, streams, cpvs, texture_x, .bik, DLS/SGT, userdata).\n"
-                + "• Expanded external trainer: Auto-repair, Super grip, Super accel, Forward boost, Instant stop, Instant race win, and granular campaign unlocks.\n"
-                + "• Zero-FPS-overhead async logging (mc2_session.log + mc2_crash.log + export/share .zip)."));
+            TextView chTv = new TextView(this);
+            chTv.setText(MarkdownRenderer.render(t(
+                "## v0.9.3 — Compatibilidad Mali, RTL y Markdown\n"
+                + "- **Backend GLES 3.0 / 2.0 reparado:** el selector de renderer ahora crea el contexto EGL real solicitado (`GLES 2.0` o `3.0`).\n"
+                + "- **Pantalla negra en Mali-G52:** `GL_RGBA` seguro en GLES 2.0, renderbuffers de profundidad dedicados por FBO, `blitVbo` en GPU y guard para `glInvalidateFramebuffer` en Mali.\n"
+                + "- **Estabilidad de FPS (30/60):** `eglSwapInterval` dinámico y pacing monotónico sin deriva; perfil **Bajos** optimizado (`75%`, sin aniso).\n"
+                + "- **Idiomas RTL (árabe):** `supportsRtl=\"false\"` y dirección LTR fija en Launcher, controles táctiles y menú rápido.\n"
+                + "- **Notas en Markdown:** modal **QUÉ HAY DE NUEVO** con formato enriquecido y explicaciones en cada ajuste.\n"
+                + "- **Diagnóstico `[GFX]`:** el log `mc2_session.log` registra GPU, versión GL real, estado del FBO y primer frame.",
+                "## v0.9.3 — Mali Compatibility, RTL & Markdown\n"
+                + "- **Fixed GLES 3.0 / 2.0 selector:** the backend toggle now creates the actual requested EGL context (`GLES 2.0` or `3.0`).\n"
+                + "- **Mali-G52 black screen fix:** safe `GL_RGBA` on GLES 2.0, dedicated depth renderbuffers per ping-pong FBO, GPU `blitVbo`, and Mali guard for `glInvalidateFramebuffer`.\n"
+                + "- **FPS pacing (30/60):** dynamic `eglSwapInterval` with drift-free monotonic deadline; tuned **Low** preset (`75%`, no aniso).\n"
+                + "- **RTL locales (Arabic):** `supportsRtl=\"false\"` and locked LTR layout direction on Launcher, touch HUD and quick menu.\n"
+                + "- **Markdown release notes:** rich **WHAT'S NEW** modal plus concise descriptions on every launcher setting.\n"
+                + "- **`[GFX]` diagnostics:** `mc2_session.log` now records GPU, real GL version, FBO status and first frame."), th, density));
+            chTv.setTextColor(th.text);
+            chTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.9f);
+            chTv.setLineSpacing(dp(2), 1.12f);
+            chTv.setMovementMethod(LinkMovementMethod.getInstance());
+            chTv.setLinkTextColor(th.accent2);
+            ch.addView(chTv);
+            if (lastUpdateResult != null && lastUpdateResult.ok && !lastUpdateResult.notes.isEmpty()) {
+                TextView openNotes = th.actionButton(this, t("QUÉ HAY DE NUEVO (" + lastUpdateResult.latestTag + ")", "WHAT'S NEW (" + lastUpdateResult.latestTag + ")"), false);
+                openNotes.setPadding(dp(10), dp(7), dp(10), dp(7));
+                openNotes.setOnClickListener(v -> showReleaseNotesModal(lastUpdateResult));
+                LinearLayout.LayoutParams onLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                onLp.topMargin = dp(8);
+                ch.addView(openNotes, onLp);
+            }
             infoDetailCol.addView(ch);
             infoDetailCol.addView(th.sectionHeader(this, t("SOLUCIÓN DE PROBLEMAS", "TROUBLESHOOTING")));
             LinearLayout faq = filesCard(th.border);
-            addNote(faq, t(
-                "• Pantalla negra al iniciar: usa VERIFICAR A FONDO en ARCHIVOS y revisa si el safe mode desactivó MSAA/Bloom.\n"
-                + "• Un mod no aparece: pulsa REESCANEAR en ARCHIVOS -> MODS y verifica que incluya carpetas tune/, city/, model/, geometry/, texture_x/ o un .dat/.zip válido.\n"
-                + "• Cierre inesperado: abre INFO -> LOGS Y CRASH y comparte el paquete .zip.",
-                "• Black screen on boot: run DEEP VERIFY under FILES and check if safe mode disabled MSAA/Bloom.\n"
-                + "• Mod missing: tap RESCAN under FILES -> MODS and confirm it contains tune/, city/, model/, geometry/, texture_x/ or a valid .dat/.zip.\n"
-                + "• Unexpected exit: open INFO -> LOGS & CRASH and share the .zip bundle."));
+            TextView faqTv = new TextView(this);
+            faqTv.setText(MarkdownRenderer.render(t(
+                "- **Pantalla negra con audio:** cambia **Backend** a `GLES 2.0`, baja escala a `75%` y revisa `INFO -> LOGS Y CRASH`.\n"
+                + "- **FPS inestables:** selecciona perfil **Bajos**, límite `30` FPS y `VSync ON`.\n"
+                + "- **Un mod no aparece:** pulsa **REESCANEAR** en `ARCHIVOS -> MODS` y verifica carpetas `tune/`, `city/`, `model/`, `geometry/`, `texture_x/` o un `.dat`/`.zip` válido.\n"
+                + "- **Cierre inesperado:** comparte el `.zip` desde `INFO -> LOGS Y CRASH` en [GitHub Issues](https://github.com/xGowther2102/PMC2Android/issues).",
+                "- **Black screen with audio:** switch **Renderer** to `GLES 2.0`, lower scale to `75%`, and check `INFO -> LOGS & CRASH`.\n"
+                + "- **Unstable FPS:** pick **Low** preset, `30` FPS cap, and `VSync ON`.\n"
+                + "- **Mod missing:** tap **RESCAN** under `FILES -> MODS` and confirm `tune/`, `city/`, `model/`, `geometry/`, `texture_x/` or a valid `.dat`/`.zip`.\n"
+                + "- **Unexpected exit:** share the `.zip` from `INFO -> LOGS & CRASH` on [GitHub Issues](https://github.com/xGowther2102/PMC2Android/issues)."), th, density));
+            faqTv.setTextColor(th.text);
+            faqTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.8f);
+            faqTv.setLineSpacing(dp(2), 1.12f);
+            faqTv.setMovementMethod(LinkMovementMethod.getInstance());
+            faqTv.setLinkTextColor(th.accent2);
+            faq.addView(faqTv);
             infoDetailCol.addView(faq);
         } else if (infoCat == INFO_CAT_UPDATES) {
             renderUpdatesSection(infoDetailCol);
@@ -2606,6 +2780,43 @@ public class MainActivity extends Activity {
         showModalCard(card, 640);
     }
 
+    private void showReleaseNotesModal(UpdateChecker.Result res) {
+        if (res == null) return;
+        UiSfxPlayer.play(this, UiSfxPlayer.Sfx.CONFIRM);
+        String subtitle = (res.latestTag == null ? "" : res.latestTag)
+            + (res.releaseTitle == null || res.releaseTitle.isEmpty() ? "" : (" · " + res.releaseTitle));
+        LinearLayout card = modalShell(t("QUÉ HAY DE NUEVO", "WHAT'S NEW"), subtitle);
+        card.setPadding(dp(16), dp(12), dp(16), dp(12));
+
+        ScrollView sv = new ScrollView(this);
+        TextView body = new TextView(this);
+        if (res.notes != null && !res.notes.trim().isEmpty()) {
+            body.setText(MarkdownRenderer.render(res.notes.trim(), th, getResources().getDisplayMetrics().density));
+            body.setMovementMethod(LinkMovementMethod.getInstance());
+            body.setLinkTextColor(th.accent2);
+        } else {
+            body.setText(t("Sin notas.", "No notes."));
+        }
+        body.setTextColor(th.text);
+        body.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.4f);
+        body.setTypeface(Mc2Theme.fontRegular(this));
+        body.setLineSpacing(dp(2), 1.14f);
+        body.setPadding(0, dp(4), 0, dp(8));
+        sv.addView(body);
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int svH = Math.min(dp(240), Math.max(dp(150), dm.heightPixels - dp(165)));
+        card.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, svH));
+
+        TextView close = th.actionButton(this, t("CERRAR", "CLOSE"), true);
+        close.setPadding(dp(12), dp(8), dp(12), dp(8));
+        close.setOnClickListener(v -> { UiSfxPlayer.play(this, UiSfxPlayer.Sfx.BACK); closeModal(); });
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.topMargin = dp(8);
+        card.addView(close, clp);
+        showModalCard(card, 560);
+    }
+
     private void renderUpdatesSection(LinearLayout col) {
         col.addView(th.sectionHeader(this, t("ACTUALIZACIONES (GITHUB RELEASES)", "UPDATES (GITHUB RELEASES)")));
         String curVer = "v" + BuildConfig.VERSION_TAG;
@@ -2708,7 +2919,25 @@ public class MainActivity extends Activity {
 
         if (lastUpdateResult != null && lastUpdateResult.ok && !lastUpdateResult.notes.isEmpty()) {
             col.addView(th.sectionHeader(this, t("NOTAS DE LA RELEASE", "RELEASE NOTES")));
-            addNote(col, lastUpdateResult.notes);
+            LinearLayout notesCard = filesCard(th.accent2);
+            TextView previewTv = new TextView(this);
+            previewTv.setText(MarkdownRenderer.toPlainPreview(lastUpdateResult.notes));
+            previewTv.setTextColor(th.textMuted);
+            previewTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.8f);
+            previewTv.setMaxLines(2);
+            previewTv.setEllipsize(TextUtils.TruncateAt.END);
+            previewTv.setLineSpacing(dp(2), 1.08f);
+            notesCard.addView(previewTv);
+
+            TextView whatsNewBtn = th.actionButton(this,
+                t("QUÉ HAY DE NUEVO", "WHAT'S NEW"), true);
+            whatsNewBtn.setPadding(dp(10), dp(7), dp(10), dp(7));
+            whatsNewBtn.setOnClickListener(v -> showReleaseNotesModal(lastUpdateResult));
+            LinearLayout.LayoutParams wnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            wnLp.topMargin = dp(8);
+            notesCard.addView(whatsNewBtn, wnLp);
+            col.addView(notesCard);
         } else {
             col.addView(th.sectionHeader(this, t("REPOSITORIO", "REPOSITORY")));
             addNote(col, UpdateChecker.REPO_URL + "\n"
@@ -3228,21 +3457,40 @@ public class MainActivity extends Activity {
 
     private void addSeekRow(LinearLayout parent, String label, int current,
                             int min, int max, int step, String unit, IntCb cb) {
+        addSeekRow(parent, label, null, current, min, max, step, unit, cb);
+    }
+
+    private void addSeekRow(LinearLayout parent, String label, String desc, int current,
+                            int min, int max, int step, String unit, IntCb cb) {
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
         top.setPadding(0, dp(6), 0, dp(2));
+        LinearLayout left = new LinearLayout(this);
+        left.setOrientation(LinearLayout.VERTICAL);
         TextView lbl = new TextView(this);
         lbl.setText(label);
         lbl.setTextColor(th.text);
         lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.4f);
         lbl.setTypeface(Mc2Theme.fontMedium(this));
-        top.addView(lbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        left.addView(lbl);
+        if (desc != null && !desc.isEmpty()) {
+            TextView d = new TextView(this);
+            d.setText(desc);
+            d.setTextColor(th.textMuted);
+            d.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.2f);
+            left.addView(d);
+        }
+        top.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView valTv = new TextView(this);
         valTv.setText(current + unit);
         valTv.setTextColor(th.accent);
         valTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f);
         valTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        top.addView(valTv);
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vlp.leftMargin = dp(8);
+        top.addView(valTv, vlp);
         parent.addView(top);
 
         SeekBar sb = new SeekBar(this);

@@ -38,6 +38,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -86,6 +88,16 @@ typedef void (*MC2PFN_GET_QUERYUI64V)(GLuint, GLenum, GLuint64 *);
 // ---------------------------------------------------------------------------
 
 namespace {
+
+void mc2LogEventf(const char *fmt, ...) {
+    char buf[384];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    mc2_pc_log_event(buf);
+    PORTDBG("%s", buf);
+}
 
 std::atomic<bool> gRunning{false};
 std::atomic<bool> gAttached{false};
@@ -917,6 +929,7 @@ GLuint compileShader(GLenum type, const char *src) {
         char log[1024];
         GLsizei len = 0;
         glGetShaderInfoLog(sh, sizeof(log), &len, log);
+        mc2LogEventf("[GFX] shader FAIL (tipo=0x%X): %.280s", (unsigned)type, len > 0 ? log : "?");
         setError(std::string("shader: ") + std::string(log, (size_t) len));
         glDeleteShader(sh);
         return 0;
@@ -994,6 +1007,7 @@ GLuint buildD3DProgram() {
         char log[1024];
         GLsizei len = 0;
         glGetProgramInfoLog(prog, sizeof(log), &len, log);
+        mc2LogEventf("[GFX] d3d link FAIL: %.280s", len > 0 ? log : "?");
         setError(std::string("d3d link: ") + std::string(log, (size_t) len));
         glDeleteProgram(prog);
         return 0;
@@ -1023,6 +1037,10 @@ GLuint buildD3DProgramVariant(const char *vsSrc, const char *fsSrc, bool bindUv1
     glDeleteShader(vs);
     glDeleteShader(fs);
     if (!ok) {
+        char log[1024];
+        GLsizei len = 0;
+        glGetProgramInfoLog(prog, sizeof(log), &len, log);
+        mc2LogEventf("[GFX] link FAIL (%s): %.280s", label ? label : "?", len > 0 ? log : "?");
         glDeleteProgram(prog);
         return 0;
     }
@@ -1363,7 +1381,8 @@ void renderMain() {
         return;
     }
 
-    EGLConfig cfg = chooseConfig(dpy, gRenderer.load(), EGL_WINDOW_BIT);
+    const int reqGlVer = (gRenderer.load() == 1) ? 2 : 3;
+    EGLConfig cfg = chooseConfig(dpy, reqGlVer, EGL_WINDOW_BIT);
     if (!cfg) {
         setError("sin EGLConfig compatible con la ventana");
         eglTerminate(dpy);
@@ -1379,7 +1398,7 @@ void renderMain() {
         return;
     }
 
-    EGLContext ctx = createContext(dpy, cfg, gRenderer.load());
+    EGLContext ctx = createContext(dpy, cfg, reqGlVer);
     if (ctx == EGL_NO_CONTEXT) {
         setError("eglCreateContext falló");
         eglDestroySurface(dpy, surf);
@@ -1397,15 +1416,19 @@ void renderMain() {
         return;
     }
 
-    eglSwapInterval(dpy, gVsync.load() ? 1 : 0);
+    EGLint actualGlVer = reqGlVer;
+    eglQueryContext(dpy, ctx, EGL_CONTEXT_CLIENT_VERSION, &actualGlVer);
+    int curSwapInterval = (gVsync.load() ? ((gFpsCap.load() == 30) ? 2 : 1) : 0);
+    eglSwapInterval(dpy, curSwapInterval);
 
     {
         std::lock_guard<std::mutex> lock(gMutex);
         const char *ver = (const char *) glGetString(GL_VERSION);
+        const char *ren = (const char *) glGetString(GL_RENDERER);
         gGlInfo = ver ? ver : "?";
         std::snprintf(gCrashGlInfo, sizeof(gCrashGlInfo), "%s", gGlInfo.c_str());
-        PORTDBG("[GFX] contexto EGL creado · GL_VERSION=%s",
-                ver ? ver : "?");
+        mc2LogEventf("[GFX] EGL req=GLES%d actual=%d ver='%s' renderer='%s'",
+                     reqGlVer, (int)actualGlVer, ver ? ver : "?", ren ? ren : "?");
     }
 
     GLuint prog = buildProgram();
@@ -1413,6 +1436,8 @@ void renderMain() {
     GLuint d3dProgOpaque = buildD3DProgramOpaque();
     GLuint d3dProgHwFull = buildD3DProgramVariant(kD3DVertexShaderHwFull, kD3DFragmentShader, true, "HW-VTX completo");
     GLuint d3dProgHwOpaque = buildD3DProgramVariant(kD3DVertexShaderHwOpaque, kD3DFragmentShaderOpaque, false, "HW-VTX opaco Early-Z/LRZ");
+    mc2LogEventf("[GFX] progs base=%u d3d=%u opq=%u hwFull=%u hwOpq=%u",
+                 prog, d3dProg, d3dProgOpaque, d3dProgHwFull, d3dProgHwOpaque);
     if (!d3dProgHwFull || !d3dProgHwOpaque) {
         mc2_pc_set_hw_vtx_transform(0);
     } else {
@@ -1477,6 +1502,24 @@ void renderMain() {
     glGenBuffers(1, &vbo);
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
     glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
+
+    GLuint blitVbo = 0;
+    {
+        Mc2Vertex bq[4];
+        memset(bq, 0, sizeof(bq));
+        const float xs[4] = { -1.0f,  1.0f, -1.0f,  1.0f };
+        const float ys[4] = { -1.0f, -1.0f,  1.0f,  1.0f };
+        const float us[4] = {  0.0f,  1.0f,  0.0f,  1.0f };
+        const float vs[4] = {  0.0f,  0.0f,  1.0f,  1.0f };
+        for (int k = 0; k < 4; k++) {
+            bq[k].x = xs[k]; bq[k].y = ys[k]; bq[k].z = 0.0f; bq[k].w = 1.0f;
+            bq[k].r = 255; bq[k].g = 255; bq[k].b = 255; bq[k].a = 255;
+            bq[k].u = us[k]; bq[k].v = vs[k];
+        }
+        glGenBuffers(1, &blitVbo);
+        glBindBuffer(GL_ARRAY_BUFFER, blitVbo);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(bq), bq, GL_STATIC_DRAW);
+    }
 
     GLuint d3dVbo[3] = {0, 0, 0}, d3dIbo[3] = {0, 0, 0};
     glGenBuffers(3, d3dVbo);
@@ -1614,11 +1657,12 @@ void renderMain() {
     typedef void (*PFN_BLIT_FB)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
     typedef void (*PFN_INVALIDATE_FB)(GLenum, GLsizei, const GLenum *);
     const char *glVerStr = reinterpret_cast<const char *>(glGetString(GL_VERSION));
-    const bool isGles3Ctx = (glVerStr && std::strstr(glVerStr, "OpenGL ES 3.") != nullptr);
+    const char *glRenStr = reinterpret_cast<const char *>(glGetString(GL_RENDERER));
+    const bool isGles3Ctx = (reqGlVer >= 3) && (actualGlVer >= 3) && (glVerStr && std::strstr(glVerStr, "OpenGL ES 3.") != nullptr);
+    const bool isMaliGpu = (glRenStr && std::strstr(glRenStr, "Mali") != nullptr);
     const bool hasPackedDS = isGles3Ctx || (glExts && std::strstr(glExts, "GL_OES_packed_depth_stencil") != nullptr);
-    const bool hasRgba8 = isGles3Ctx || (glExts && std::strstr(glExts, "GL_OES_rgb8_rgba8") != nullptr);
     const GLenum dsRbFmt = hasPackedDS ? GL_DEPTH24_STENCIL8_OES : GL_DEPTH_COMPONENT16;
-    const GLenum sceneTexFmt = hasRgba8 ? GL_RGBA8 : GL_RGBA;
+    const GLenum sceneTexFmt = isGles3Ctx ? GL_RGBA8 : GL_RGBA;
     auto pRenderbufferStorageMultisample = isGles3Ctx
             ? reinterpret_cast<PFN_RB_MULTISAMPLE>(eglGetProcAddress("glRenderbufferStorageMultisample"))
             : nullptr;
@@ -1669,7 +1713,7 @@ void renderMain() {
     glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &hwMaxRb);
     const int maxSurfDim = std::max(1024, std::min(4096, (int)std::min(hwMaxTex, hwMaxRb)));
 
-    GLuint sceneResolveFbo[2] = {0, 0}, sceneTex[2] = {0, 0}, sceneSingleDepthRb = 0;
+    GLuint sceneResolveFbo[2] = {0, 0}, sceneTex[2] = {0, 0}, sceneSingleDepthRb[2] = {0, 0};
     int sceneCur = 0;
     bool scenePrevValid = false;
     GLuint sceneMsaaFbo = 0, sceneMsaaColorRb = 0, sceneMsaaDepthRb = 0;
@@ -1690,6 +1734,8 @@ void renderMain() {
 
     auto start = std::chrono::steady_clock::now();
     auto fpsWindow = start;
+    std::chrono::steady_clock::time_point nextFrameDeadline{};
+    int lastCap = -1;
     int fpsFrames = 0;
     int gameFpsFrames = 0;
     uint32_t lastGameFrameId = 0;
@@ -1775,6 +1821,8 @@ void renderMain() {
             int desiredW = std::min(maxSurfDim, std::max(1, targetW * effScale / 100));
             int desiredH = std::min(maxSurfDim, std::max(1, targetH * effScale / 100));
             if (!sceneFboReady || curSceneW != desiredW || curSceneH != desiredH || curSceneMsaa != activeMsaa) {
+                while (glGetError() != GL_NO_ERROR) {}
+                GLenum activeTexFmt = sceneTexFmt;
                 for (int si = 0; si < 2; si++) {
                     if (sceneTex[si] == 0) glGenTextures(1, &sceneTex[si]);
                     glActiveTexture(GL_TEXTURE0);
@@ -1783,8 +1831,13 @@ void renderMain() {
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-                    glTexImage2D(GL_TEXTURE_2D, 0, sceneTexFmt, desiredW, desiredH, 0,
+                    glTexImage2D(GL_TEXTURE_2D, 0, activeTexFmt, desiredW, desiredH, 0,
                                  GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                    if (activeTexFmt != GL_RGBA && glGetError() != GL_NO_ERROR) {
+                        activeTexFmt = GL_RGBA;
+                        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, desiredW, desiredH, 0,
+                                     GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                    }
 
                     if (sceneResolveFbo[si] == 0) glGenFramebuffers(1, &sceneResolveFbo[si]);
                     glBindFramebuffer(GL_FRAMEBUFFER, sceneResolveFbo[si]);
@@ -1792,6 +1845,7 @@ void renderMain() {
                 }
 
                 bool ok = true;
+                GLenum fbStatus = GL_FRAMEBUFFER_COMPLETE;
                 if (activeMsaa > 0) {
                     for (int si = 0; si < 2; si++) {
                         glBindFramebuffer(GL_FRAMEBUFFER, sceneResolveFbo[si]);
@@ -1809,21 +1863,24 @@ void renderMain() {
                     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, sceneMsaaColorRb);
                     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, sceneMsaaDepthRb);
                     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, sceneMsaaDepthRb);
-                    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                    fbStatus = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+                    if (fbStatus != GL_FRAMEBUFFER_COMPLETE) {
                         activeMsaa = 0;
                         ok = false;
                     }
                 }
                 if (activeMsaa == 0) {
-                    if (sceneSingleDepthRb == 0) glGenRenderbuffers(1, &sceneSingleDepthRb);
-                    glBindRenderbuffer(GL_RENDERBUFFER, sceneSingleDepthRb);
-                    glRenderbufferStorage(GL_RENDERBUFFER, dsRbFmt, desiredW, desiredH);
                     ok = true;
                     for (int si = 0; si < 2; si++) {
+                        if (sceneSingleDepthRb[si] == 0) glGenRenderbuffers(1, &sceneSingleDepthRb[si]);
+                        glBindRenderbuffer(GL_RENDERBUFFER, sceneSingleDepthRb[si]);
+                        glRenderbufferStorage(GL_RENDERBUFFER, dsRbFmt, desiredW, desiredH);
                         glBindFramebuffer(GL_FRAMEBUFFER, sceneResolveFbo[si]);
-                        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, sceneSingleDepthRb);
-                        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, hasPackedDS ? sceneSingleDepthRb : 0);
-                        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, sceneSingleDepthRb[si]);
+                        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, hasPackedDS ? sceneSingleDepthRb[si] : 0);
+                        GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+                        if (st != GL_FRAMEBUFFER_COMPLETE) {
+                            fbStatus = st;
                             ok = false;
                         }
                     }
@@ -1835,12 +1892,9 @@ void renderMain() {
                 curSceneW = desiredW;
                 curSceneH = desiredH;
                 curSceneMsaa = activeMsaa;
-                if (ok) {
-                    PORTDBG("[GFX] FBO offscreen %dx%d · escala=%d%% · MSAA=%dx",
-                            desiredW, desiredH, scale, activeMsaa);
-                } else {
-                    PORTDBG("[GFX] FBO offscreen falló, volviendo a FBO 0");
-                }
+                mc2LogEventf("[GFX] FBO %dx%d gles3=%d fmt=0x%X ds=0x%X msaa=%d ok=%d status=0x%X",
+                             desiredW, desiredH, isGles3Ctx ? 1 : 0, (unsigned)activeTexFmt, (unsigned)dsRbFmt,
+                             activeMsaa, ok ? 1 : 0, (unsigned)fbStatus);
             }
             if (sceneFboReady) {
                 vx = 0;
@@ -1908,18 +1962,7 @@ void renderMain() {
         }
         bool renderedD3D = false;
         auto drawFullscreenTex = [&](GLuint texId, GLuint dstFbo, int vpX, int vpY, int vpW, int vpH, bool reenableScissor) {
-            if (texId == 0 || vpW <= 0 || vpH <= 0) return;
-            Mc2Vertex q[4];
-            memset(q, 0, sizeof(q));
-            const float xs[4] = { -1.0f,  1.0f, -1.0f,  1.0f };
-            const float ys[4] = { -1.0f, -1.0f,  1.0f,  1.0f };
-            const float us[4] = {  0.0f,  1.0f,  0.0f,  1.0f };
-            const float vs[4] = {  0.0f,  0.0f,  1.0f,  1.0f };
-            for (int k = 0; k < 4; k++) {
-                q[k].x = xs[k]; q[k].y = ys[k]; q[k].z = 0.0f; q[k].w = 1.0f;
-                q[k].r = 255; q[k].g = 255; q[k].b = 255; q[k].a = 255;
-                q[k].u = us[k]; q[k].v = vs[k];
-            }
+            if (texId == 0 || blitVbo == 0 || vpW <= 0 || vpH <= 0) return;
             glDisable(GL_SCISSOR_TEST);
             glDisable(GL_BLEND);
             glBlendEquation(GL_FUNC_ADD);
@@ -1931,16 +1974,20 @@ void renderMain() {
             glBindFramebuffer(GL_FRAMEBUFFER, dstFbo);
             glViewport(vpX, vpY, vpW, vpH);
             glUseProgram(d3dProg);
-            glBindBuffer(GL_ARRAY_BUFFER, 0);
+            glBindBuffer(GL_ARRAY_BUFFER, blitVbo);
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
             glEnableVertexAttribArray(0);
             glEnableVertexAttribArray(1);
             glEnableVertexAttribArray(2);
             glEnableVertexAttribArray(3);
-            glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(Mc2Vertex), &q[0].x);
-            glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Mc2Vertex), &q[0].r);
-            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(Mc2Vertex), &q[0].u);
-            glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, sizeof(Mc2Vertex), &q[0].u1);
+            glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(Mc2Vertex),
+                                  reinterpret_cast<const void *>(offsetof(Mc2Vertex, x)));
+            glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Mc2Vertex),
+                                  reinterpret_cast<const void *>(offsetof(Mc2Vertex, r)));
+            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(Mc2Vertex),
+                                  reinterpret_cast<const void *>(offsetof(Mc2Vertex, u)));
+            glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, sizeof(Mc2Vertex),
+                                  reinterpret_cast<const void *>(offsetof(Mc2Vertex, u1)));
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, texId);
             glUniform1i(uD3DTex, 0);
@@ -1977,8 +2024,11 @@ void renderMain() {
                 glGetIntegerv(GL_ALPHA_BITS, &abits);
                 glGetIntegerv(GL_STENCIL_BITS, &sbits);
                 glGetIntegerv(GL_DEPTH_BITS, &dbits);
-                PORTDBG("[GFX] primer frame D3D · batches=%u verts=%u idx=%u · fb(A=%d,D=%d,S=%d)",
-                        rf->batch_count, rf->vert_count, rf->idx_count, abits, dbits, sbits);
+                mc2LogEventf("[GFX] first-frame gles3=%d batches=%u verts=%u useFbo=%d fboReady=%d hwVtx=%d scale=%d%% fb(A=%d,D=%d,S=%d) glErr=0x%X",
+                             isGles3Ctx ? 1 : 0, rf->batch_count, rf->vert_count,
+                             useSceneFbo ? 1 : 0, sceneFboReady ? 1 : 0,
+                             (gHwVtxEnabled.load() && d3dProgHwFull && d3dProgHwOpaque) ? 1 : 0,
+                             scale, abits, dbits, sbits, (unsigned)glGetError());
             }
             if (gDitherEnabled.load(std::memory_order_relaxed)) glEnable(GL_DITHER);
             else glDisable(GL_DITHER);
@@ -2718,7 +2768,7 @@ void renderMain() {
                     glBindFramebuffer(GL_FRAMEBUFFER, sceneResolveFbo[sceneCur]);
                 } else {
                     glBindFramebuffer(GL_FRAMEBUFFER, sceneResolveFbo[sceneCur]);
-                    if (pInvalidateFramebuffer) {
+                    if (pInvalidateFramebuffer && !isMaliGpu) {
                         const GLenum invDs[2] = {GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT};
                         pInvalidateFramebuffer(GL_FRAMEBUFFER, 2, invDs);
                     }
@@ -2978,16 +3028,30 @@ void renderMain() {
 
         int cap = gFpsCap.load();
         bool vsyncActive = gVsync.load();
-        /* Respetar el cap de FPS incluso en pantallas de 120 Hz con VSync activo:
-           en 60 Hz spent ya cubre el presupuesto y no se duerme; en 120 Hz evita
-           re-renderizar el mismo frame del juego dos veces a 120 FPS. */
+        int wantSwap = !vsyncActive ? 0 : ((cap == 30) ? 2 : 1);
+        if (wantSwap != curSwapInterval) {
+            eglSwapInterval(dpy, wantSwap);
+            curSwapInterval = wantSwap;
+        }
+        /* Pacing monotónico sin deriva: respeta 30/60/90/120 FPS incluso en 120 Hz
+           y evita oscilaciones 30 -> 22 -> 14 -> 30 en GPUs de gama baja. */
         if (cap > 0) {
-            long long budgetUs = 1000000LL / cap;
-            if (vsyncActive && budgetUs > 1000LL) budgetUs -= 500LL;
-            auto spent = std::chrono::duration_cast<std::chrono::microseconds>(now - loopStart).count();
-            if (spent < budgetUs) {
-                std::this_thread::sleep_for(std::chrono::microseconds(budgetUs - spent));
+            auto budget = std::chrono::microseconds(1000000LL / cap);
+            if (cap != lastCap || nextFrameDeadline == std::chrono::steady_clock::time_point{} ||
+                now > nextFrameDeadline + budget * 2) {
+                nextFrameDeadline = now;
+                lastCap = cap;
             }
+            nextFrameDeadline += budget;
+            auto wakeTarget = (vsyncActive && budget.count() > 1000LL)
+                              ? (nextFrameDeadline - std::chrono::microseconds(500))
+                              : nextFrameDeadline;
+            if (now < wakeTarget) {
+                std::this_thread::sleep_until(wakeTarget);
+            }
+        } else {
+            lastCap = 0;
+            nextFrameDeadline = {};
         }
     }
 
@@ -3022,14 +3086,15 @@ void renderMain() {
     for (int si = 0; si < 2; si++) {
         if (sceneResolveFbo[si] != 0) glDeleteFramebuffers(1, &sceneResolveFbo[si]);
         if (sceneTex[si] != 0) glDeleteTextures(1, &sceneTex[si]);
+        if (sceneSingleDepthRb[si] != 0) glDeleteRenderbuffers(1, &sceneSingleDepthRb[si]);
     }
-    if (sceneSingleDepthRb != 0) glDeleteRenderbuffers(1, &sceneSingleDepthRb);
     if (bloomFboA != 0) glDeleteFramebuffers(1, &bloomFboA);
     if (bloomTexA != 0) glDeleteTextures(1, &bloomTexA);
     if (bloomFboB != 0) glDeleteFramebuffers(1, &bloomFboB);
     if (bloomTexB != 0) glDeleteTextures(1, &bloomTexB);
     glDeleteBuffers(3, d3dVbo);
     glDeleteBuffers(3, d3dIbo);
+    if (blitVbo != 0) glDeleteBuffers(1, &blitVbo);
     glDeleteBuffers(1, &vbo);
     if (gpuTimerOk && gpuTimerQuery[0]) pDelQueries(2, gpuTimerQuery);
     if (bloomExtractProg) glDeleteProgram(bloomExtractProg);

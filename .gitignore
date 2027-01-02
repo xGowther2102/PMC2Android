@@ -28,6 +28,12 @@ assets_p.dat
 streams_pc.dat
 city/
 audio/
+
+# Notas internas de auditoría / ingeniería inversa
+AUDIT_INDEX.md
+RE_MAP.md
+OPTIMIZACIONES_F3.md
+mc2-pc-android/pipeline/
 video/
 texture_x/
 userdata/

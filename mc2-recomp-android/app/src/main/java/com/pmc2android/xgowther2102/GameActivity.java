@@ -390,6 +390,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        getWindow().getDecorView().setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
         activeActivity = new WeakReference<>(this);
         CrashReporter.installUncaughtHandler(this);
         CrashReporter.markGameSessionStart(this);

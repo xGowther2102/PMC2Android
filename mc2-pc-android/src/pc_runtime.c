@@ -255,6 +255,10 @@ static void pc_event_log(const char *line) {
 #endif
 }
 
+void mc2_pc_log_event(const char *msg) {
+    pc_event_log(msg);
+}
+
 static void pc_event_logf(const char *fmt, ...) {
     char tmp[256];
     va_list ap;

@@ -243,6 +243,7 @@ void mc2_pc_set_cheats_config(uint32_t builtin_mask, uint32_t trainer_mask,
                               int traffic_density, int ped_density,
                               int time_of_day, int weather);
 void mc2_pc_trigger_cheat_action(int action_id);
+void mc2_pc_log_event(const char *msg);
 
 int mc2hook_is_enabled(void);
 int mc2hook_reflection_res(void);

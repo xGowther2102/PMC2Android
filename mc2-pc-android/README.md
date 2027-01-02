@@ -24,9 +24,9 @@ Ejecutado con las herramientas de `mc2-xbox/tools` (`disasm`, `func_id`, `abi_an
 
 | Etapa | Resultado | Directorio |
 |---|---|---|
-| **Desensamblado (`disasm`)** | `769,976` instrucciones, `11,216` funciones en `.text` (85.6% alcanzable) | `pipeline/disasm/` |
-| **Identificación (`func_id`)** | `659` vtables de C++ (motor AGE), `13,018` entradas clasificadas | `pipeline/func_id/` |
-| **Análisis de ABI (`abi_analysis`)** | `11,216` firmas (`2,594` métodos `thiscall`) | `pipeline/abi/` |
+| **Desensamblado (`disasm`)** | `769,976` instrucciones, `11,216` funciones en `.text` (85.6% alcanzable) | *(local, excluido de git)* |
+| **Identificación (`func_id`)** | `659` vtables de C++ (motor AGE), `13,018` entradas clasificadas | *(local, excluido de git)* |
+| **Análisis de ABI (`abi_analysis`)** | `11,216` firmas (`2,594` métodos `thiscall`) | *(local, excluido de git)* |
 | **Traducción a C (`recomp`)** | **`11,226 / 11,226` funciones traducidas (`0` fallos)**, `1,352,916` líneas de C en 45 fragmentos (`recomp_0000.c` .. `recomp_0044.c`) | `recomp/gen/` |
 
 ---
@@ -78,7 +78,7 @@ Prueba en vivo ejecutada por ADB inalámbrico con los datos originales de PC en 
   - Pacing de 60 FPS en `IDirect3DDevice9::Present` con `nanosleep` para ritmo real de fotogramas y prevención de contención de hilos.
   - Renderizado verificado en hardware real (Adreno 750 / GLES 3.2): pantalla legal, personajes de Midnight Club II (Hector, Moses), logos en japonés "湾岸 MIDNIGHT CLUB II", caja de diálogo "Introducir partida guardada / Introducción de nombre" y textos en español ("Aceptar introducción: Intro / Cancelar introducción de nombre: Esc").
 - **Controles Táctiles y Gamepad:**
-  - Controles táctiles transparentes integrados en [`GameActivity.java`](file:///C:/Users/mamal/WorkBuddy%20AI/PORTS/mc2-recomp-android/app/src/main/java/com/ports/mc2/GameActivity.java): D-Pad (Arriba, Abajo, Izquierda, Derecha), `ESC`, `CAM`, `ENTER`, `NITRO`, `SHIFT`, `FRENO`, `GAS` y botón `HUD`.
+  - Controles táctiles transparentes integrados en [`GameActivity.java`](../mc2-recomp-android/app/src/main/java/com/pmc2android/xgowther2102/GameActivity.java): D-Pad (Arriba, Abajo, Izquierda, Derecha), `ESC`, `CAM`, `ENTER`, `NITRO`, `SHIFT`, `FRENO`, `GAS` y botón `HUD`.
   - Conexión directa a `IDirectInputDevice8A::GetDeviceState` y cola de eventos de pulsación individual `GetDeviceData`.
   - Tasa de refresco medida: **53 a 60 FPS estables** a resolución nativa completa.
 
