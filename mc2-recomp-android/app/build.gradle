@@ -3,8 +3,8 @@ plugins {
 }
 
 // Versión única del producto. Toda la UI y el runtime leen BuildConfig.VERSION_NAME.
-def appVersionCode = 13
-def appVersionName = '0.9.3'
+def appVersionCode = 14
+def appVersionName = '0.9.4'
 
 def keystorePropsFile = rootProject.file('keystore.properties')
 def keystoreProps = new Properties()

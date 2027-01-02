@@ -2483,25 +2483,21 @@ public class MainActivity extends Activity {
                 "Todos los trucos y desbloqueos granulares (Carreras, Ciudades, Vehículos, Personalización, Habilidades) se gestionan en vivo desde el menú rápido -> pestaña CHT. No bloquean ni reescriben el perfil de campaña.",
                 "All cheats and granular unlocks (Races, Cities, Vehicles, Customization, Abilities) are controlled live from the quick menu -> CHT tab. They do not block or rewrite your campaign profile."));
         } else if (infoCat == 5) {
-            infoDetailCol.addView(th.sectionHeader(this, t("NOVEDADES v0.9.3 Y PREGUNTAS FRECUENTES", "v0.9.3 CHANGES & FAQ")));
+            infoDetailCol.addView(th.sectionHeader(this, t("NOVEDADES v0.9.4 Y PREGUNTAS FRECUENTES", "v0.9.4 CHANGES & FAQ")));
             float density = getResources().getDisplayMetrics().density;
             LinearLayout ch = filesCard(th.accent2);
             TextView chTv = new TextView(this);
             chTv.setText(MarkdownRenderer.render(t(
-                "## v0.9.3 — Compatibilidad Mali, RTL y Markdown\n"
-                + "- **Backend GLES 3.0 / 2.0 reparado:** el selector de renderer ahora crea el contexto EGL real solicitado (`GLES 2.0` o `3.0`).\n"
-                + "- **Pantalla negra en Mali-G52:** `GL_RGBA` seguro en GLES 2.0, renderbuffers de profundidad dedicados por FBO, `blitVbo` en GPU y guard para `glInvalidateFramebuffer` en Mali.\n"
-                + "- **Estabilidad de FPS (30/60):** `eglSwapInterval` dinámico y pacing monotónico sin deriva; perfil **Bajos** optimizado (`75%`, sin aniso).\n"
-                + "- **Idiomas RTL (árabe):** `supportsRtl=\"false\"` y dirección LTR fija en Launcher, controles táctiles y menú rápido.\n"
-                + "- **Notas en Markdown:** modal **QUÉ HAY DE NUEVO** con formato enriquecido y explicaciones en cada ajuste.\n"
-                + "- **Diagnóstico `[GFX]`:** el log `mc2_session.log` registra GPU, versión GL real, estado del FBO y primer frame.",
-                "## v0.9.3 — Mali Compatibility, RTL & Markdown\n"
-                + "- **Fixed GLES 3.0 / 2.0 selector:** the backend toggle now creates the actual requested EGL context (`GLES 2.0` or `3.0`).\n"
-                + "- **Mali-G52 black screen fix:** safe `GL_RGBA` on GLES 2.0, dedicated depth renderbuffers per ping-pong FBO, GPU `blitVbo`, and Mali guard for `glInvalidateFramebuffer`.\n"
-                + "- **FPS pacing (30/60):** dynamic `eglSwapInterval` with drift-free monotonic deadline; tuned **Low** preset (`75%`, no aniso).\n"
-                + "- **RTL locales (Arabic):** `supportsRtl=\"false\"` and locked LTR layout direction on Launcher, touch HUD and quick menu.\n"
-                + "- **Markdown release notes:** rich **WHAT'S NEW** modal plus concise descriptions on every launcher setting.\n"
-                + "- **`[GFX]` diagnostics:** `mc2_session.log` now records GPU, real GL version, FBO status and first frame."), th, density));
+                "## v0.9.4 — Corrección visual en Mali y modo GLES 2.0\n"
+                + "- **Interfaz y primer plano en Mali-G52:** corregido el caché de uniformes, bucles de lectura/escritura en render targets y desactivado `timer_query` en Mali.\n"
+                + "- **Modo compatible GLES 2.0:** usa el shader único probado, mezcla clásica y `GL_STREAM_DRAW` sin HW-VTX.\n"
+                + "- **Pantalla completa al bajar escala:** al no usar FBO offscreen el juego llena todo el encuadre sin encogerse al centro.\n"
+                + "- **Diagnóstico `[GFX]`:** registra `RT-FBO`, conteo de shaders `p=(...)` y `glGetError()` en el menú.",
+                "## v0.9.4 — Mali Visual Fix & GLES 2.0 Mode\n"
+                + "- **Mali-G52 UI & foreground fix:** fixed shader uniform cache flags, render-target feedback loops, and disabled `timer_query` on Mali.\n"
+                + "- **GLES 2.0 compatibility mode:** uses the proven single shader, classic blending, and `GL_STREAM_DRAW` without HW-VTX.\n"
+                + "- **Full viewport at low scale:** without offscreen FBO, the image fills the aspect-fitted screen instead of shrinking.\n"
+                + "- **`[GFX]` diagnostics:** logs `RT-FBO` status, shader batch counts `p=(...)`, and menu `glGetError()`."), th, density));
             chTv.setTextColor(th.text);
             chTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.9f);
             chTv.setLineSpacing(dp(2), 1.12f);

@@ -8,7 +8,7 @@
   <img src="mc2-pc-android/PMC2Android_logo.png" alt="PMC2Android Logo" width="540" />
 </p>
 
-> **Estado del proyecto:** **En desarrollo activo (`v0.9.3` Beta)** — Funcional y jugable, con mejoras constantes.
+> **Estado del proyecto:** **En desarrollo activo (`v0.9.4` Beta)** — Funcional y jugable, con mejoras constantes.
 
 **PMC2Android** te permite jugar **Midnight Club II (PC)** de forma **nativa en Android**, **sin emulador**, usando los archivos originales del juego de PC. Corre directamente en teléfonos de 64 bits con gráficos mejorados, controles táctiles y soporte para mandos.
 
@@ -16,7 +16,7 @@
 
 ## Capturas de muestra
 
-| Launcher (`v0.9.3`) | Menú principal en juego (`60 FPS`) |
+| Launcher (`v0.9.4`) | Menú principal en juego (`60 FPS`) |
 | :---: | :---: |
 | ![Launcher PMC2Android](docs/screenshots/launcher.png) | ![Menú principal Midnight Club II](docs/screenshots/main_menu.png) |
 
@@ -33,12 +33,11 @@
 
 ---
 
-## Novedades en `v0.9.3`
+## Novedades en `v0.9.4`
 
-* **Corrección de pantalla negra en teléfonos con gráficos Mali** (como Helio G85 / Mali-G52) y reparación del selector **GLES 2.0**.
-* **FPS más estables** al limitar a `30` o `60 FPS`, junto con un perfil **Bajos** optimizado para gamas de entrada.
-* **Idiomas de derecha a izquierda (como árabe):** los menús y botones ya no aparecen invertidos.
-* **Descripciones en las opciones** del launcher y nueva ventana **Qué hay de nuevo**.
+* **Corrección visual en gráficos Mali:** soluciona los menús y elementos que no se dibujaban en pantallas oscuras (ej. Helio G85 / Mali-G52).
+* **Modo compatible `GLES 2.0` reforzado:** usa la ruta clásica más compatible para dispositivos con fallos de imagen.
+* **Encuadre completo al bajar escala:** al usar `GLES 2.0` sin efectos extras, la imagen llena el formato elegido sin encogerse al centro.
 
 El historial completo de versiones anteriores está en **[CHANGELOG.md](CHANGELOG.md)**.
 

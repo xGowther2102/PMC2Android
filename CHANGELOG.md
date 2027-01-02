@@ -4,6 +4,15 @@ Registro de mejoras y correcciones de cada versión de PMC2Android.
 
 ---
 
+## v0.9.4 — Corrección visual en Mali y modo GLES 2.0
+
+* **Menús y primer plano en Mali:** corregido el fallo que dejaba visible solo el fondo oscuro en teléfonos como Helio G85 / Mali-G52.
+* **Modo compatible `GLES 2.0`:** ahora usa la ruta clásica de dibujo y mezcla para evitar incompatibilidades en drivers móviles.
+* **Pantalla completa al bajar escala:** al desactivar efectos post-proceso en `GLES 2.0`, la imagen ya no se encoge en un recuadro pequeño.
+* **Reportes más claros:** el registro incluye el estado de los render targets y del arranque del menú.
+
+---
+
 ## v0.9.3 — Compatibilidad Mali, FPS estables y mejor launcher
 
 * **Pantalla negra en gráficos Mali (ej. Helio G85 / Mali-G52):** se corrigieron los fallos de imagen en pantallas negras con sonido y se reparó el selector **GLES 2.0** para que realmente active ese modo compatible.

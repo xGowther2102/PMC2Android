@@ -1421,24 +1421,27 @@ void renderMain() {
     int curSwapInterval = (gVsync.load() ? ((gFpsCap.load() == 30) ? 2 : 1) : 0);
     eglSwapInterval(dpy, curSwapInterval);
 
+    const char *glVerStr = reinterpret_cast<const char *>(glGetString(GL_VERSION));
+    const char *glRenStr = reinterpret_cast<const char *>(glGetString(GL_RENDERER));
+    const bool isGles3Ctx = (reqGlVer >= 3) && (actualGlVer >= 3) && (glVerStr && std::strstr(glVerStr, "OpenGL ES 3.") != nullptr);
+    const bool isMaliGpu = (glRenStr && std::strstr(glRenStr, "Mali") != nullptr);
     {
         std::lock_guard<std::mutex> lock(gMutex);
-        const char *ver = (const char *) glGetString(GL_VERSION);
-        const char *ren = (const char *) glGetString(GL_RENDERER);
-        gGlInfo = ver ? ver : "?";
+        gGlInfo = glVerStr ? glVerStr : "?";
         std::snprintf(gCrashGlInfo, sizeof(gCrashGlInfo), "%s", gGlInfo.c_str());
-        mc2LogEventf("[GFX] EGL req=GLES%d actual=%d ver='%s' renderer='%s'",
-                     reqGlVer, (int)actualGlVer, ver ? ver : "?", ren ? ren : "?");
+        mc2LogEventf("[GFX] EGL req=GLES%d actual=%d gles3=%d mali=%d ver='%s' renderer='%s'",
+                     reqGlVer, (int)actualGlVer, isGles3Ctx ? 1 : 0, isMaliGpu ? 1 : 0,
+                     glVerStr ? glVerStr : "?", glRenStr ? glRenStr : "?");
     }
 
     GLuint prog = buildProgram();
     GLuint d3dProg = buildD3DProgram();
-    GLuint d3dProgOpaque = buildD3DProgramOpaque();
-    GLuint d3dProgHwFull = buildD3DProgramVariant(kD3DVertexShaderHwFull, kD3DFragmentShader, true, "HW-VTX completo");
-    GLuint d3dProgHwOpaque = buildD3DProgramVariant(kD3DVertexShaderHwOpaque, kD3DFragmentShaderOpaque, false, "HW-VTX opaco Early-Z/LRZ");
+    GLuint d3dProgOpaque = isGles3Ctx ? buildD3DProgramOpaque() : 0;
+    GLuint d3dProgHwFull = isGles3Ctx ? buildD3DProgramVariant(kD3DVertexShaderHwFull, kD3DFragmentShader, true, "HW-VTX completo") : 0;
+    GLuint d3dProgHwOpaque = isGles3Ctx ? buildD3DProgramVariant(kD3DVertexShaderHwOpaque, kD3DFragmentShaderOpaque, false, "HW-VTX opaco Early-Z/LRZ") : 0;
     mc2LogEventf("[GFX] progs base=%u d3d=%u opq=%u hwFull=%u hwOpq=%u",
                  prog, d3dProg, d3dProgOpaque, d3dProgHwFull, d3dProgHwOpaque);
-    if (!d3dProgHwFull || !d3dProgHwOpaque) {
+    if (!isGles3Ctx || !d3dProgHwFull || !d3dProgHwOpaque) {
         mc2_pc_set_hw_vtx_transform(0);
     } else {
         mc2_pc_set_hw_vtx_transform(gHwVtxEnabled.load() ? 1 : 0);
@@ -1635,7 +1638,9 @@ void renderMain() {
     int persistW = 0;
     int persistH = 0;
     bool persistValid = false;
-    static std::atomic<bool> s_firstFrameLogged{false};
+    bool firstFrameLogged = false;
+    bool menuDiagLogged = false;
+    bool rtFboLogged = false;
 
 #ifndef GL_READ_FRAMEBUFFER
 #define GL_READ_FRAMEBUFFER 0x8CA8
@@ -1656,10 +1661,6 @@ void renderMain() {
     typedef void (*PFN_RB_MULTISAMPLE)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
     typedef void (*PFN_BLIT_FB)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
     typedef void (*PFN_INVALIDATE_FB)(GLenum, GLsizei, const GLenum *);
-    const char *glVerStr = reinterpret_cast<const char *>(glGetString(GL_VERSION));
-    const char *glRenStr = reinterpret_cast<const char *>(glGetString(GL_RENDERER));
-    const bool isGles3Ctx = (reqGlVer >= 3) && (actualGlVer >= 3) && (glVerStr && std::strstr(glVerStr, "OpenGL ES 3.") != nullptr);
-    const bool isMaliGpu = (glRenStr && std::strstr(glRenStr, "Mali") != nullptr);
     const bool hasPackedDS = isGles3Ctx || (glExts && std::strstr(glExts, "GL_OES_packed_depth_stencil") != nullptr);
     const GLenum dsRbFmt = hasPackedDS ? GL_DEPTH24_STENCIL8_OES : GL_DEPTH_COMPONENT16;
     const GLenum sceneTexFmt = isGles3Ctx ? GL_RGBA8 : GL_RGBA;
@@ -1688,7 +1689,7 @@ void renderMain() {
     {
         const char *exts = (const char *) glGetString(GL_EXTENSIONS);
         std::string extStr = exts ? exts : "";
-        if (extStr.find("GL_EXT_disjoint_timer_query") != std::string::npos) {
+        if (!isMaliGpu && isGles3Ctx && extStr.find("GL_EXT_disjoint_timer_query") != std::string::npos) {
             pGenQueries = reinterpret_cast<MC2PFN_GEN_QUERIES>(eglGetProcAddress("glGenQueriesEXT"));
             pDelQueries = reinterpret_cast<MC2PFN_DEL_QUERIES>(eglGetProcAddress("glDeleteQueriesEXT"));
             pBeginQuery = reinterpret_cast<MC2PFN_BEGIN_QUERY>(eglGetProcAddress("glBeginQueryEXT"));
@@ -1909,11 +1910,10 @@ void renderMain() {
         }
         if (!useSceneFbo) {
             scenePrevValid = false;
-            int directScale = std::min(100, scale);
-            vw = std::max(1, targetW * directScale / 100);
-            vh = std::max(1, targetH * directScale / 100);
-            vx = (w - vw) / 2;
-            vy = (h - vh) / 2;
+            vx = winVx;
+            vy = winVy;
+            vw = winVw;
+            vh = winVh;
             mainSceneFbo = 0;
         }
 
@@ -2019,7 +2019,8 @@ void renderMain() {
         }
         if (rf && rf->frame_id > 0 && rf->batch_count > 0) {
             renderedD3D = true;
-            if (!s_firstFrameLogged.exchange(true)) {
+            if (!firstFrameLogged) {
+                firstFrameLogged = true;
                 GLint abits = -1, sbits = -1, dbits = -1;
                 glGetIntegerv(GL_ALPHA_BITS, &abits);
                 glGetIntegerv(GL_STENCIL_BITS, &sbits);
@@ -2027,33 +2028,42 @@ void renderMain() {
                 mc2LogEventf("[GFX] first-frame gles3=%d batches=%u verts=%u useFbo=%d fboReady=%d hwVtx=%d scale=%d%% fb(A=%d,D=%d,S=%d) glErr=0x%X",
                              isGles3Ctx ? 1 : 0, rf->batch_count, rf->vert_count,
                              useSceneFbo ? 1 : 0, sceneFboReady ? 1 : 0,
-                             (gHwVtxEnabled.load() && d3dProgHwFull && d3dProgHwOpaque) ? 1 : 0,
+                             (isGles3Ctx && gHwVtxEnabled.load() && d3dProgHwFull && d3dProgHwOpaque) ? 1 : 0,
                              scale, abits, dbits, sbits, (unsigned)glGetError());
             }
             if (gDitherEnabled.load(std::memory_order_relaxed)) glEnable(GL_DITHER);
             else glDisable(GL_DITHER);
 
-            if (rf->vert_count > 0 && rf->idx_count > 0 && rf->frame_id != lastUploadedFrameId) {
-                /* Triple-ring de VBO/IBO: evita orphaning continuo y fragmentacion de
-                   Gfx dev en Adreno KGSL sin bloquear la GPU (el slot tiene 3 frames de margen). */
-                d3dRingIdx = (d3dRingIdx + 1) % 3;
+            if (rf->vert_count > 0 && rf->idx_count > 0 && (rf->frame_id != lastUploadedFrameId || !isGles3Ctx)) {
                 const GLsizeiptr vBytes = (GLsizeiptr)(rf->vert_count * sizeof(Mc2Vertex));
                 const GLsizeiptr iBytes = (GLsizeiptr)(rf->idx_count * sizeof(uint32_t));
-                glBindBuffer(GL_ARRAY_BUFFER, d3dVbo[d3dRingIdx]);
-                if (vBytes > d3dVboCap[d3dRingIdx]) {
-                    GLsizeiptr allocV = (vBytes + 262143) & ~((GLsizeiptr)262143);
-                    d3dVboCap[d3dRingIdx] = allocV;
-                    glBufferData(GL_ARRAY_BUFFER, allocV, nullptr, GL_DYNAMIC_DRAW);
-                }
-                glBufferSubData(GL_ARRAY_BUFFER, 0, vBytes, rf->verts);
+                if (!isGles3Ctx) {
+                    /* Ruta compatible GLES 2.0 (equivalente a v0.9.0): buffer stream en slot 0. */
+                    d3dRingIdx = 0;
+                    glBindBuffer(GL_ARRAY_BUFFER, d3dVbo[0]);
+                    glBufferData(GL_ARRAY_BUFFER, vBytes, rf->verts, GL_STREAM_DRAW);
+                    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, d3dIbo[0]);
+                    glBufferData(GL_ELEMENT_ARRAY_BUFFER, iBytes, rf->indices, GL_STREAM_DRAW);
+                } else {
+                    /* Triple-ring de VBO/IBO: evita orphaning continuo y fragmentacion de
+                       Gfx dev en Adreno KGSL sin bloquear la GPU (el slot tiene 3 frames de margen). */
+                    d3dRingIdx = (d3dRingIdx + 1) % 3;
+                    glBindBuffer(GL_ARRAY_BUFFER, d3dVbo[d3dRingIdx]);
+                    if (vBytes > d3dVboCap[d3dRingIdx]) {
+                        GLsizeiptr allocV = (vBytes + 262143) & ~((GLsizeiptr)262143);
+                        d3dVboCap[d3dRingIdx] = allocV;
+                        glBufferData(GL_ARRAY_BUFFER, allocV, nullptr, GL_DYNAMIC_DRAW);
+                    }
+                    glBufferSubData(GL_ARRAY_BUFFER, 0, vBytes, rf->verts);
 
-                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, d3dIbo[d3dRingIdx]);
-                if (iBytes > d3dIboCap[d3dRingIdx]) {
-                    GLsizeiptr allocI = (iBytes + 131071) & ~((GLsizeiptr)131071);
-                    d3dIboCap[d3dRingIdx] = allocI;
-                    glBufferData(GL_ELEMENT_ARRAY_BUFFER, allocI, nullptr, GL_DYNAMIC_DRAW);
+                    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, d3dIbo[d3dRingIdx]);
+                    if (iBytes > d3dIboCap[d3dRingIdx]) {
+                        GLsizeiptr allocI = (iBytes + 131071) & ~((GLsizeiptr)131071);
+                        d3dIboCap[d3dRingIdx] = allocI;
+                        glBufferData(GL_ELEMENT_ARRAY_BUFFER, allocI, nullptr, GL_DYNAMIC_DRAW);
+                    }
+                    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, iBytes, rf->indices);
                 }
-                glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, iBytes, rf->indices);
                 lastUploadedFrameId = rf->frame_id;
             }
 
@@ -2123,11 +2133,13 @@ void renderMain() {
                 bool useTexRgb = false;
                 bool useTexA = false;
                 bool fogSet = false;
+                bool fogParamsSet = false;
                 bool wantFog = false;
                 uint8_t fogMode = 0;
                 uint32_t fogColor = 0;
                 float fogStart = 0.0f, fogEnd = 0.0f, fogDensity = 0.0f;
                 bool alphaSet = false;
+                bool alphaParamsSet = false;
                 bool alphaTest = false, colorkey = false;
                 uint8_t alphaFunc = 0, alphaRef = 0;
                 bool hookSet = false;
@@ -2155,15 +2167,24 @@ void renderMain() {
                 bool toFbo = false;
             } bs;
 
+            uint32_t pCnt[4] = {0, 0, 0, 0};
+            uint32_t fboDraws = 0;
+
             for (uint32_t bi = 0; bi < rf->batch_count; bi++) {
                 const Mc2DrawBatch &b = rf->batches[bi];
 
                 bool toFbo = (b.target_va != 0 && b.target_w > 0 && b.target_h > 0);
+                if (toFbo) fboDraws++;
                 float desiredFlipY = 1.0f;
                 if (toFbo && b.target_cube_face >= 1u && b.target_cube_face <= 6u) {
                     GlCubeEntry &ce = cubeCache[b.target_va];
                     ce.lastUsedFrame = frame;
                     uint32_t edge = b.target_w;
+                    if (ce.texId != 0 && tbc.boundCube2 == ce.texId) {
+                        if (tbc.activeUnit != 2) { glActiveTexture(GL_TEXTURE2); tbc.activeUnit = 2; }
+                        glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+                        tbc.boundCube2 = 0;
+                    }
                     if (ce.texId == 0 || ce.edge != edge) {
                         if (ce.texId == 0) glGenTextures(1, &ce.texId);
                         glActiveTexture(GL_TEXTURE0);
@@ -2216,14 +2237,23 @@ void renderMain() {
                     fe.lastUsedFrame = frame;
                     rte.isRt = true;
                     rte.lastUsedFrame = frame;
+                    if (rte.texId != 0) {
+                        for (int tu = 0; tu < 2; tu++) {
+                            if (tbc.bound2D[tu] == rte.texId) {
+                                glActiveTexture(tu == 0 ? GL_TEXTURE0 : GL_TEXTURE1);
+                                tbc.activeUnit = tu;
+                                glBindTexture(GL_TEXTURE_2D, 0);
+                                tbc.bound2D[tu] = 0;
+                                tbc.lastVa[tu] = 0;
+                                tbc.lastEntry[tu] = nullptr;
+                            }
+                        }
+                    }
                     if (fe.fbo == 0 || fe.w != b.target_w || fe.h != b.target_h || rte.texId == 0) {
                         if (rte.texId == 0) glGenTextures(1, &rte.texId);
                         glActiveTexture(GL_TEXTURE0);
                         tbc.activeUnit = 0;
                         glBindTexture(GL_TEXTURE_2D, rte.texId);
-                        tbc.bound2D[0] = rte.texId;
-                        tbc.lastVa[0] = b.target_va;
-                        tbc.lastEntry[0] = &rte;
                         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
                         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
                         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -2231,6 +2261,10 @@ void renderMain() {
                         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
                                      (GLsizei)b.target_w, (GLsizei)b.target_h, 0,
                                      GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                        glBindTexture(GL_TEXTURE_2D, 0);
+                        tbc.bound2D[0] = 0;
+                        tbc.lastVa[0] = 0;
+                        tbc.lastEntry[0] = nullptr;
                         rte.width = b.target_w;
                         rte.height = b.target_h;
                         rte.version = 1;
@@ -2248,6 +2282,23 @@ void renderMain() {
                         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rte.texId, 0);
                         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, fe.depthStencilRb);
                         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, hasPackedDS ? fe.depthStencilRb : 0);
+                        GLenum usedFmt = dsRbFmt;
+                        GLenum rtSt = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+                        if (rtSt != GL_FRAMEBUFFER_COMPLETE && dsRbFmt != GL_DEPTH_COMPONENT16) {
+                            glBindRenderbuffer(GL_RENDERBUFFER, fe.depthStencilRb);
+                            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16,
+                                                  (GLsizei)b.target_w, (GLsizei)b.target_h);
+                            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, fe.depthStencilRb);
+                            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
+                            usedFmt = GL_DEPTH_COMPONENT16;
+                            rtSt = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+                        }
+                        if (!rtFboLogged || rtSt != GL_FRAMEBUFFER_COMPLETE) {
+                            rtFboLogged = true;
+                            mc2LogEventf("[GFX] RT-FBO %ux%u fmt=0x%X status=0x%X",
+                                         (unsigned)b.target_w, (unsigned)b.target_h,
+                                         (unsigned)usedFmt, (unsigned)rtSt);
+                        }
                         curBoundFbo = fe.fbo;
                         fe.w = b.target_w;
                         fe.h = b.target_h;
@@ -2384,18 +2435,25 @@ void renderMain() {
                 }
                 if (wantBlend) {
                     if (!bs.valid || !bs.wantBlend || bs.blendOp != b.blend_op) {
-                        glBlendEquationSeparate(mapD3DBlendOp(b.blend_op), GL_FUNC_ADD);
+                        if (isGles3Ctx) glBlendEquationSeparate(mapD3DBlendOp(b.blend_op), GL_FUNC_ADD);
+                        else glBlendEquation(mapD3DBlendOp(b.blend_op));
                         bs.blendOp = b.blend_op;
                     }
                     if (!bs.valid || !bs.wantBlend || bs.srcBlend != b.src_blend || bs.dstBlend != b.dst_blend) {
-                        glBlendFuncSeparate(mapD3DBlend(b.src_blend, GL_SRC_ALPHA),
-                                            mapD3DBlend(b.dst_blend, GL_ONE_MINUS_SRC_ALPHA),
-                                            GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                        if (isGles3Ctx) {
+                            glBlendFuncSeparate(mapD3DBlend(b.src_blend, GL_SRC_ALPHA),
+                                                mapD3DBlend(b.dst_blend, GL_ONE_MINUS_SRC_ALPHA),
+                                                GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                        } else {
+                            glBlendFunc(mapD3DBlend(b.src_blend, GL_SRC_ALPHA),
+                                        mapD3DBlend(b.dst_blend, GL_ONE_MINUS_SRC_ALPHA));
+                        }
                         bs.srcBlend = b.src_blend;
                         bs.dstBlend = b.dst_blend;
                     }
                 } else if (!bs.valid) {
-                    glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+                    if (isGles3Ctx) glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+                    else glBlendEquation(GL_FUNC_ADD);
                 }
                 bs.wantBlend = wantBlend;
 
@@ -2427,14 +2485,16 @@ void renderMain() {
                     }
                 }
 
-                /* Elegir shader sin discard (Early-Z/LRZ) siempre que no haya alpha-test real ni Stage 1,
-                   y variante HW-VTX cuando el batch trae VB/IB crudos para transformar en GPU. */
-                const bool useHwVtx = (b.hw_vtx != 0 && hwShadersOk &&
+                /* Elegir shader sin discard (Early-Z/LRZ) y variante HW-VTX solo en GLES 3.0;
+                   en modo compatible GLES 2.0 se usa siempre d3dProg (ruta probada de v0.9.0). */
+                const bool useHwVtx = (isGles3Ctx && b.hw_vtx != 0 && hwShadersOk &&
                                        b.hw_vb0_ptr != nullptr && b.hw_ib_ptr != nullptr);
-                const bool useOpaqueProg = ((useHwVtx ? d3dProgs[3].prog : d3dProgs[1].prog) != 0 &&
+                const bool useOpaqueProg = (isGles3Ctx &&
+                                            (useHwVtx ? d3dProgs[3].prog : d3dProgs[1].prog) != 0 &&
                                             !effectiveAlphaTest && !wantColorkeyDiscard &&
                                             cop1 <= 1u && aop1 <= 1u);
                 const int progIdx = (useHwVtx ? 2 : 0) + (useOpaqueProg ? 1 : 0);
+                pCnt[progIdx]++;
                 const D3DProgInfo &pi = d3dProgs[progIdx];
                 if (curD3DProg != pi.prog) {
                     glUseProgram(pi.prog);
@@ -2473,30 +2533,31 @@ void renderMain() {
                 }
                 if (wantFog) {
                     uint8_t fm = b.fog_mode ? b.fog_mode : 3u;
-                    if (!pu.fogSet || pu.fogMode != fm) {
+                    if (!pu.fogParamsSet || pu.fogMode != fm) {
                         glUniform1f(pi.uFogMode, (float)fm);
                         pu.fogMode = fm;
                     }
-                    if (!pu.fogSet || pu.fogColor != b.fog_color) {
+                    if (!pu.fogParamsSet || pu.fogColor != b.fog_color) {
                         float fR = ((b.fog_color >> 16) & 0xFFu) / 255.0f;
                         float fG = ((b.fog_color >> 8) & 0xFFu) / 255.0f;
                         float fB = (b.fog_color & 0xFFu) / 255.0f;
                         glUniform3f(pi.uFogColor, fR, fG, fB);
                         pu.fogColor = b.fog_color;
                     }
-                    if (!pu.fogSet || pu.fogStart != b.fog_start) {
+                    if (!pu.fogParamsSet || pu.fogStart != b.fog_start) {
                         glUniform1f(pi.uFogStart, b.fog_start);
                         pu.fogStart = b.fog_start;
                     }
                     const float effFogEnd = b.fog_end * frameFogMult;
-                    if (!pu.fogSet || pu.fogEnd != effFogEnd) {
+                    if (!pu.fogParamsSet || pu.fogEnd != effFogEnd) {
                         glUniform1f(pi.uFogEnd, effFogEnd);
                         pu.fogEnd = effFogEnd;
                     }
-                    if (!pu.fogSet || pu.fogDensity != b.fog_density) {
+                    if (!pu.fogParamsSet || pu.fogDensity != b.fog_density) {
                         glUniform1f(pi.uFogDensity, b.fog_density);
                         pu.fogDensity = b.fog_density;
                     }
+                    pu.fogParamsSet = true;
                 }
                 pu.fogSet = true;
 
@@ -2593,14 +2654,15 @@ void renderMain() {
                         pu.alphaTest = effectiveAlphaTest;
                     }
                     if (effectiveAlphaTest) {
-                        if (!pu.alphaSet || pu.alphaFunc != af) {
+                        if (!pu.alphaParamsSet || pu.alphaFunc != af) {
                             glUniform1f(pi.uAlphaFunc, (float)af);
                             pu.alphaFunc = af;
                         }
-                        if (!pu.alphaSet || pu.alphaRef != b.alpha_ref) {
+                        if (!pu.alphaParamsSet || pu.alphaRef != b.alpha_ref) {
                             glUniform1f(pi.uAlphaRef, (float)b.alpha_ref / 255.0f);
                             pu.alphaRef = b.alpha_ref;
                         }
+                        pu.alphaParamsSet = true;
                     }
                     if (!pu.alphaSet || pu.colorkey != wantColorkeyDiscard) {
                         glUniform1f(pi.uColorkeyDiscard, wantColorkeyDiscard ? 1.0f : 0.0f);
@@ -2745,6 +2807,13 @@ void renderMain() {
                                    GL_UNSIGNED_INT,
                                    (const void *)(uintptr_t)(b.first_idx * sizeof(uint32_t)));
                 }
+            }
+            if (!menuDiagLogged && rf && rf->batch_count >= 12) {
+                menuDiagLogged = true;
+                mc2LogEventf("[GFX] menu-frame gles3=%d batches=%u p=(%u,%u,%u,%u) fboDraws=%u useFbo=%d glErr=0x%X",
+                             isGles3Ctx ? 1 : 0, rf->batch_count,
+                             pCnt[0], pCnt[1], pCnt[2], pCnt[3],
+                             fboDraws, useSceneFbo ? 1 : 0, (unsigned)glGetError());
             }
             if (tbc.activeUnit != 0) {
                 glActiveTexture(GL_TEXTURE0);
